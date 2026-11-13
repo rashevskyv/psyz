@@ -32,6 +32,7 @@ typedef struct {
     int range_w;         // PS1 horizontal display range in dots, zero for 256
     PsyzSize max_canvas; // zero for VIDEO_LAYOUT_MAX_CANVAS
     int max_canvas_px;   // canvas area budget, zero for no limit
+    int scale; // integer scale, zero for the largest one that fits the fb
 } VideoLayoutIn;
 
 typedef struct {
@@ -118,8 +119,16 @@ static inline void VideoLayout_Resolve(
         shown = VideoLayout_ShownWidth(in, fb);
         area = in->request;
         k = MAX(MIN(area.h / fb.h, (int)(area.w / shown)), 1);
-        c.w = (int)((area.w * fb.w / (k * shown) + 7) & ~7);
-        c.h = (area.h / k + 7) & ~7;
+        if (in->scale > 0) {
+            // a fixed scale: the canvas is exactly request / scale, so no
+            // display pixel is cut; a fb too big for it gets a smaller one
+            k = MIN(k, in->scale);
+            c.w = (int)(area.w * fb.w / (k * shown)) & ~1;
+            c.h = (area.h / k) & ~1;
+        } else {
+            c.w = (int)((area.w * fb.w / (k * shown) + 7) & ~7);
+            c.h = (area.h / k + 7) & ~7;
+        }
         c = VideoLayout_LimitCanvas(in, fb, c);
         fit.w = (int)((c.w * k * shown + (fb.w >> 1)) / fb.w);
         fit.h = c.h * k;

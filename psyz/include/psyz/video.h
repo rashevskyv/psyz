@@ -186,6 +186,18 @@ PsyzSize Psyz_VideoGetDisplaySize(void);
 int Psyz_VideoSimulateDisplay(PsyzSize size);
 
 /**
+ * @brief Fix the integer scale of the custom output resolution
+ *
+ * With a scale, the canvas is exactly the Psyz_VideoSetResolution size divided
+ * by the scale in both axes. A framebuffer that does not fit at that scale
+ * uses the largest scale that fits. 0 (default) always uses the largest one.
+ * Only the SDL3 backends implement it.
+ *
+ * @return 0 on success, -1 if negative
+ */
+int Psyz_VideoSetScale(int scale);
+
+/**
  * @brief Set a custom output resolution
  *
  * Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize()) will effectively match

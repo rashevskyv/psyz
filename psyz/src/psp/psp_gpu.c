@@ -199,6 +199,8 @@ static void SetDrawTarget(int edram_offset, int stride) {
                          (unsigned int)stride);
 }
 
+static int video_scale; // Psyz_VideoSetScale, zero for the largest fit
+
 static void UpdateOutputMapping(void) {
     VideoLayoutIn in = {
         {GU_SCR_WIDTH, GU_SCR_HEIGHT},
@@ -208,7 +210,8 @@ static void UpdateOutputMapping(void) {
         aspect_mode,
         set_disp_horiz,
         {GU_VRAM_WIDTH, GU_SCR_HEIGHT},
-        0};
+        0,
+        video_scale};
     VideoLayout_Resolve(&in, &layout);
     if (layout.native &&
         (Psyz_GetRectWidth(layout.present) != (unsigned int)layout.canvas.w ||
@@ -1094,6 +1097,16 @@ int Psyz_VideoSetAnchor(PsyzAnchor anchor) {
 }
 
 PsyzAnchor Psyz_VideoGetAnchor(void) { return video_anchor; }
+
+int Psyz_VideoSetScale(int scale) {
+    if (scale < 0) {
+        return -1;
+    }
+    video_scale = scale;
+    UpdateOutputMapping();
+    UpdateScissor();
+    return 0;
+}
 
 PsyzRect Psyz_VideoGetDrawArea(void) {
     if (!layout.fb.w) {

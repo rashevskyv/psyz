@@ -40,6 +40,7 @@ static void ResetVideo(void) {
     Psyz_VideoSetResolution(PSYZ_DEFAULT_RESOLUTION);
     Psyz_VideoSetAnchor(PSYZ_ANCHOR_CENTER);
     Psyz_VideoSetAspectMode(PSYZ_ASPECT_DISPLAY);
+    Psyz_VideoSetScale(0);
     SetVideoMode(MODE_NTSC);
     ResetGraph(0);
 }
@@ -126,6 +127,25 @@ ZTEST(video, for_384x240_games_with_square_pixels_on_psp) {
     Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize());
     Psyz_VideoSetAspectMode(PSYZ_ASPECT_SQUARE);
     zexpect_rect_eq(Psyz_VideoGetDrawArea(), -48, -16, 432, 256);
+}
+
+ZTEST(video, fixed_scale_on_switch) {
+    SetFramebuffer(256, 240, 0, 0);
+    Psyz_VideoSetAspectMode(PSYZ_ASPECT_SQUARE);
+    Psyz_VideoSetScale(3);
+    Psyz_VideoSimulateDisplay(DISPLAY_SWITCH);
+    Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize());
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -85, 0, 341, 240); // 426x240
+    Psyz_VideoSimulateDisplay(DISPLAY_SWITCH_DOCKED);
+    Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize());
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -192, -60, 448, 300); // 640x360
+    Psyz_VideoSetScale(5); // 240 * 5 > 1080: the largest fit is 4
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -112, -15, 368, 255);
+    SetFramebuffer(512, 240, 0, 0); // 512 * 3 > 1280: 2 on handheld
+    Psyz_VideoSetScale(3);
+    Psyz_VideoSimulateDisplay(DISPLAY_SWITCH);
+    Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize());
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -64, -60, 576, 300);
 }
 
 ZTEST(video, square_pixels_crop_wide_framebuffer) {

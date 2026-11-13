@@ -130,6 +130,7 @@ static WndSize wnd_size_in_pixels = {0, 0};
 static PsyzSize fb_size = {256, 240}; // PS1 display mode
 static PsyzSize res_request = {0, 0}; // PSYZ_DEFAULT_RESOLUTION
 static PsyzAnchor video_anchor = PSYZ_ANCHOR_CENTER;
+static int video_scale; // Psyz_VideoSetScale, zero for the largest fit
 static PsyzSize simulated_display;
 
 static void SetWindowSizeInPixels(int width, int height) {
@@ -295,6 +296,14 @@ int Psyz_VideoSetAnchor(PsyzAnchor anchor) {
 
 PsyzAnchor Psyz_VideoGetAnchor(void) { return video_anchor; }
 
+int Psyz_VideoSetScale(int scale) {
+    if (scale < 0) {
+        return -1;
+    }
+    video_scale = scale;
+    return 0;
+}
+
 static VideoLayout ResolveVideoLayout(void) {
     VideoLayoutIn in = {0};
     VideoLayout layout;
@@ -306,6 +315,11 @@ static VideoLayout ResolveVideoLayout(void) {
     in.range_w = set_disp_horiz;
     in.max_canvas.w = VRAM_W;
     in.max_canvas.h = VRAM_H;
+    in.scale = video_scale;
+    if (video_scale > 0) {
+        // the canvas is a host texture, not VRAM: 960x540 must fit
+        in.max_canvas.w = in.max_canvas.h = 2048;
+    }
     VideoLayout_Resolve(&in, &layout);
     return layout;
 }
