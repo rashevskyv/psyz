@@ -65,6 +65,19 @@ size_t Psyz_CdPullSamples(short* out, size_t numFrames);
  */
 void Psyz_CdSetReadCB(PsyzCdReadCB cb);
 
+/**
+ * @brief Play a raw PCM file at the next XA read in place of the disk
+ *
+ * The next CdlReadN or CdlReadS in CdlModeRT streams this file instead of the
+ * sectors at CD_pos: signed 16-bit little-endian, mono, 37800 Hz, no header.
+ * At its end the stream gives silence, as an XA channel does. One-shot: a
+ * new call or NULL drops a file that no read has taken.
+ *
+ * @param path PCM file, or NULL to clear
+ * @return File size in bytes, or -1 if path is NULL or cannot be read
+ */
+long Psyz_CdSetPcmOverride(const char* path);
+
 #ifdef __cplusplus
 }
 #endif

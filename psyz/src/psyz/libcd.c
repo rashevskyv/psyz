@@ -398,6 +398,8 @@ void Psyz_CdSetReadCB(PsyzCdReadCB cb) { disk_read_cb = cb; }
     (SECTOR_SIZE * BUFFER_SECTORS / (N_CHANNELS * SAMPLE_SIZE))
 static FILE* track_file;
 static const TrackEntry* track_file_track;
+static int track_is_pcm;   // track_file is a raw s16le mono 37800 Hz clip
+static FILE* pcm_override; // next CdlReadN plays this clip, see cd.h
 
 static void close_track_file(void) {
     if (track_file) {
@@ -405,6 +407,29 @@ static void close_track_file(void) {
         track_file = NULL;
     }
     track_file_track = NULL;
+    track_is_pcm = 0;
+}
+
+long Psyz_CdSetPcmOverride(const char* path) {
+    long size = -1;
+    if (pcm_override) {
+        fclose(pcm_override);
+        pcm_override = NULL;
+    }
+    if (!path || !(pcm_override = fopen(path, "rb"))) {
+        return -1;
+    }
+    // the clip is read inside the audio callback, as the XA track
+    setvbuf(pcm_override, NULL, _IOFBF, 64 * 1024);
+    if (fseek(pcm_override, 0, SEEK_END) == 0) {
+        size = ftell(pcm_override);
+    }
+    if (size <= 0 || fseek(pcm_override, 0, SEEK_SET) != 0) {
+        fclose(pcm_override);
+        pcm_override = NULL;
+        return -1;
+    }
+    return size;
 }
 static s16 cd_buf[CD_BUF_FRAMES * N_CHANNELS];
 static size_t cd_buf_pos = 0;   // current read position (in frames)
@@ -573,6 +598,23 @@ static int xa_decode_user_mono_4bit(const unsigned char* user) {
 static int xa_read_and_decode_sector(void) {
     unsigned char sector[SECTOR_SIZE];
     int gap = 0;
+    if (track_is_pcm) {
+        static short mono[XA_DECODED_MAX_FRAMES];
+        size_t n = 0;
+        if (!xa.stream_ended) {
+            n = fread(mono, sizeof(short), XA_DECODED_MAX_FRAMES, track_file);
+        }
+        for (size_t i = 0; i < n; i++) {
+            xa.decoded[i * 2 + 0] = mono[i];
+            xa.decoded[i * 2 + 1] = mono[i];
+        }
+        if (n) {
+            xa.decoded_count = (int)n;
+            xa.decoded_pos = 0;
+            return 1;
+        }
+        xa.stream_ended = 1; // clip end: silence, as at the end of XA
+    }
     while (!xa.stream_ended) {
         const size_t n = fread(sector, 1, SECTOR_SIZE, track_file);
         if (n != SECTOR_SIZE) {
@@ -844,10 +886,17 @@ static void psyz_xa_read(void) {
     }
     data_read_active = 0;
     data_sector_valid = 0;
-    if (open_track_at_cd_pos()) {
+    if (!pcm_override && open_track_at_cd_pos()) {
         return;
     }
     Psyz_AudioLock();
+    if (pcm_override) {
+        // one lock: the audio callback never reads the clip before the reset
+        close_track_file();
+        track_file = pcm_override;
+        track_is_pcm = 1;
+        pcm_override = NULL;
+    }
     xa_reset_stream();
     xa.cur_abs_sector = CdPosToInt(&CD_pos) - 1;
     xa.active = 1;
