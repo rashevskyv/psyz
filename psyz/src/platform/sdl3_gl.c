@@ -9,7 +9,7 @@
 #include <libetc.h>
 #include "../internal.h"
 #include <SDL3/SDL.h>
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(__SWITCH__)
 #include <GLES3/gl3.h>
 #elif defined(_MSC_VER) || defined(__MINGW32__) || defined(__APPLE__)
 #include "glad/glad.h"
@@ -330,7 +330,7 @@ PsyzOverlayInitCB_SDL3GL Psyz_OverlayInit_SDL3GL(PsyzOverlayInitCB_SDL3GL cb) {
 }
 
 static void ResolveGlProfile(void) {
-#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(__SWITCH__)
     bool es = true;
 #elif defined(_WIN32)
     bool es = false;

@@ -11,6 +11,19 @@ if(WIN32)
     include(${CMAKE_CURRENT_LIST_DIR}/module_win.cmake)
 endif()
 
+# Link every module into the host instead of loading it at runtime. Needed
+# where dlopen is missing (Nintendo Switch). The scheme comes from the
+# PS Vita port (artesanalintelligence/psyz, branch vita).
+if(NINTENDO_SWITCH)
+    set(_psyz_static_default ON)
+else()
+    set(_psyz_static_default OFF)
+endif()
+option(PSYZ_STATIC_MODULES "Link modules statically into their host" ${_psyz_static_default})
+if(PSYZ_STATIC_MODULES)
+    include(${CMAKE_CURRENT_LIST_DIR}/vita_module.cmake)
+endif()
+
 # psyz_exports(<target>)
 #
 # Declares that <target> is a host for all modules using that will be loaded
@@ -22,6 +35,8 @@ function(psyz_exports target)
 
     if(PSP)
         psyz_psp_host_exports(${target})
+    elseif(PSYZ_STATIC_MODULES)
+        psyz_vita_host_exports(${target})
     elseif(WIN32)
         psyz_win_export_closure(${target})
     else()
@@ -55,6 +70,11 @@ function(psyz_add_module target)
         endif()
         target_compile_definitions(${target}_objs PRIVATE
             PSYZ_MODULE_NAME="${target}")
+        return()
+    endif()
+
+    if(PSYZ_STATIC_MODULES)
+        psyz_vita_module(${target} SOURCES ${ARG_SOURCES} HOST ${ARG_HOST})
         return()
     endif()
 

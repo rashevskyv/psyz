@@ -17,8 +17,11 @@ if(NOT PSP)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST OFF CACHE BOOL "" FORCE)
     set(DARWIN ${APPLE})
+    # The Switch needs devkitPro's SDL fork (branch switch-sdl-3.4)
+    set(PSYZ_SDL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../external/SDL"
+        CACHE PATH "SDL3 source tree")
     add_subdirectory(
-        ${CMAKE_CURRENT_SOURCE_DIR}/../external/SDL
+        ${PSYZ_SDL_DIR}
         ${CMAKE_CURRENT_BINARY_DIR}/sdl
         EXCLUDE_FROM_ALL)
 endif()
@@ -309,6 +312,21 @@ elseif(PSP)
         list(APPEND PSYZ_LIBS pspprof)
         set(PSYZ_PSP_PROFILE_CFLAGS -pg)
     endif()
+elseif(NINTENDO_SWITCH)
+    # libnx + mesa (nouveau): OpenGL ES 3.0 through SDL3's EGL backend
+    if(NOT PSYZ_RENDERER STREQUAL "sdl3_gl")
+        message(FATAL_ERROR "the Switch needs PSYZ_RENDERER=sdl3_gl")
+    endif()
+    list(APPEND PSYZ_SOURCES src/platform/plat_unix.c)
+    list(APPEND PSYZ_SOURCES src/platform/sdl3_log.c)
+    list(APPEND PSYZ_SOURCES src/platform/sdl3_audio.c)
+    list(APPEND PSYZ_SOURCES src/platform/sdl3_os.c)
+    list(APPEND PSYZ_SOURCES src/platform/sdl3_gl.c)
+    list(APPEND PSYZ_SOURCES src/psyz/psyz_spu.c)
+    # mesa lives in portlibs, which the toolchain does not search by itself
+    list(APPEND PSYZ_INC ${DEVKITPRO}/portlibs/switch/include)
+    list(APPEND PSYZ_LIBS -L${DEVKITPRO}/portlibs/switch/lib
+        EGL GLESv2 glapi drm_nouveau stdc++) # mesa has C++ parts
 else()
     list(APPEND PSYZ_SOURCES src/platform/plat_unix.c)
     list(APPEND PSYZ_SOURCES src/platform/sdl3_log.c)
@@ -328,6 +346,11 @@ endif()
 
 if(NOT PSP AND NOT EMSCRIPTEN AND PSYZ_RENDERER STREQUAL "sdl3_gpu")
     list(APPEND PSYZ_SOURCES src/platform/sdl3_software.c)
+endif()
+
+if(PSYZ_STATIC_MODULES)
+    list(REMOVE_ITEM PSYZ_SOURCES src/platform/module_unix.c)
+    list(APPEND PSYZ_SOURCES src/vita/vita_module_host.c)
 endif()
 
 add_library(psyz STATIC ${PSYZ_SOURCES})

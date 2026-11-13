@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <libetc.h>
@@ -673,6 +674,28 @@ static void WaitForNextFrame(int frames) {
     gpu_stats.target_frame_time_us = target_us;
     gpu_stats.total_frames++;
     gpu_stats.using_driver_vsync = use_driver_vsync;
+
+#ifdef PSYZ_FRAME_STATS
+    // Busy time is frame start to glFinish: game logic plus GPU work, without
+    // the swap wait. A vsync-capped fps alone hides how much headroom is left.
+    {
+        static double busy_sum, busy_max, wall_sum;
+        static int n;
+        double busy = gpu_stats.last_draw_time_us;
+        busy_sum += busy;
+        wall_sum += gpu_stats.last_frame_time_us;
+        if (busy > busy_max) {
+            busy_max = busy;
+        }
+        if (++n == 60) {
+            fprintf(stderr, "[frame] fps=%.1f busy_avg=%.2fms busy_max=%.2fms\n",
+                    60e6 / wall_sum, busy_sum / 60e3, busy_max / 1e3);
+            fflush(stderr);
+            busy_sum = busy_max = wall_sum = 0;
+            n = 0;
+        }
+    }
+#endif
 
     last_frame_time = frame_end_time;
 }

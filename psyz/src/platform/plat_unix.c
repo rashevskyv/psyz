@@ -182,7 +182,9 @@ long my_erase(char* path) {
 #undef ioctl
 #include <fcntl.h>
 #include <unistd.h>
+#ifndef __SWITCH__ // newlib on the Switch has no ioctl
 #include <sys/ioctl.h>
+#endif
 int psyz_open(const char* devname, int flag) {
     int oflag = O_RDONLY;
     if (flag & FCREAT) {
@@ -268,4 +270,8 @@ int psyz_write(int fd, char* buf, int n) {
     raise_card_io_end(fd);
     return ret;
 }
+#ifdef __SWITCH__
+long psyz_ioctl(int fd, int com, int arg) { return -1; }
+#else
 long psyz_ioctl(int fd, int com, int arg) { return ioctl(fd, com, arg); }
+#endif
