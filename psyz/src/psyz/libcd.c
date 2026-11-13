@@ -760,6 +760,8 @@ static int open_track_at_cd_pos(void) {
         Psyz_AudioUnlock();
         return -1;
     }
+    // sectors are read inside the audio callback: big reads, fewer SD stalls
+    setvbuf(file, NULL, _IOFBF, 64 * 1024);
     int sector_offset = sector - track->abs_sector;
     sector_offset += track->start_sector;
     long byte_offset = (long)sector_offset * SECTOR_SIZE;
@@ -769,8 +771,8 @@ static int open_track_at_cd_pos(void) {
         Psyz_AudioUnlock();
         return -1;
     }
-    DEBUGF("opened track %s at sector %d (offset %d)", track->file_path, sector,
-           sector_offset);
+    INFOF("opened track %s at sector %d (offset %d)", track->file_path, sector,
+          sector_offset);
     track_file = file;
     track_file_track = track;
     Psyz_AudioUnlock();
