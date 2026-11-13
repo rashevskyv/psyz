@@ -226,7 +226,13 @@ static void GPU_Enqueue(u_long* packets) {
             if (env->len > 0x100) {
                 ERRORF("packet 0x%X long, likely corrupted", env->len);
             }
-            INFOF("GPU queue full, flushing");
+            static int queue_full_logged;
+            if (!queue_full_logged) {
+                // once: a big frame flushes every frame, and a log line per
+                // flush is slow on an SD card
+                queue_full_logged = 1;
+                INFOF("GPU queue full, flushing (logged once)");
+            }
             GPU_Flush();
         }
         // a flush empties the queue; the packet that did not fit still goes in

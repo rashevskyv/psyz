@@ -1939,19 +1939,19 @@ void Draw_FlushBuffer(void) {
         (GLsizeiptr)(sizeof(*index_buf) * (size_t)n_indices), index_buf);
     glBindVertexArray(VAO);
     {
+        // The grid squeezes x around the draw offset: offset + x * scale.
+        // The shader does the squeeze and the viewport keeps the whole
+        // target, so squeezed prims reach both edges of a wide canvas.
         const float grid_scale_x = GetDrawGridXScale();
         const float render_scale = (float)internal_res;
-        const GLint viewport_x = (GLint)lroundf(
-            (float)offset.x * render_scale * (1.0f - grid_scale_x));
-        const GLsizei viewport_w = (GLsizei)lroundf(
-            (float)target_size.w * render_scale * grid_scale_x);
-        glViewport(
-            viewport_x, 0, viewport_w, target_size.h * (GLsizei)internal_res);
+        glViewport(0, 0, target_size.w * (GLsizei)internal_res,
+                   target_size.h * (GLsizei)internal_res);
         glUniform2f(uniform_half_pixel, 0.5f / (render_scale * grid_scale_x),
                     0.5f / render_scale);
-        glUniform2f(uniform_draw_offset, (float)offset.x, (float)offset.y);
-        glUniform2f(
-            uniform_target_size, (float)target_size.w, (float)target_size.h);
+        glUniform2f(uniform_draw_offset, (float)offset.x / grid_scale_x,
+                    (float)offset.y);
+        glUniform2f(uniform_target_size, (float)target_size.w / grid_scale_x,
+                    (float)target_size.h);
     }
     int prim_size = 3;
     int start = 0;
