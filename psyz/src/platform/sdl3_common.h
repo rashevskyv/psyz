@@ -17,6 +17,9 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#ifdef __SWITCH__
+#include <unistd.h>
+#endif
 #include "../video_layout.h"
 #ifdef PLATFORM_IOS
 #include "../ios/ios_platform.h"
@@ -691,6 +694,9 @@ static void WaitForNextFrame(int frames) {
             fprintf(stderr, "[frame] fps=%.1f busy_avg=%.2fms busy_max=%.2fms\n",
                     60e6 / wall_sum, busy_sum / 60e3, busy_max / 1e3);
             fflush(stderr);
+#ifdef __SWITCH__
+            fsync(fileno(stderr)); // keep the number if the game crashes
+#endif
             busy_sum = busy_max = wall_sum = 0;
             n = 0;
         }
