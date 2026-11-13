@@ -121,14 +121,20 @@ PsyzModule Psyz_ModuleOpen(const char* name, void* param) {
     if (ovl_open_count[idx]) {
         // dlopen of an already loaded module returns the same instance
         WARNF("module '%s' is already open, its state is kept", ovl->name);
-    } else if (ResetOverlayMemory(idx) < 0) {
-        return 0;
+    } else {
+        INFOF("'%s': data %p+%u bss %p+%u start %p", ovl->name,
+              (void*)ovl->data, ovl->data_len, (void*)ovl->bss, ovl->bss_len,
+              (void*)ovl->start);
+        if (ResetOverlayMemory(idx) < 0) {
+            return 0;
+        }
     }
     ovl_open_count[idx]++;
     struct PsyzInternalModule* module = &g_PsyzModules[descriptor - 1];
     module->ovl = ovl;
     module->used = 1;
     ovl->start(param);
+    INFOF("'%s': start returned", ovl->name);
     return descriptor;
 }
 
