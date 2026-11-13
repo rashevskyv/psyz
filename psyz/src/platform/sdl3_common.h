@@ -67,9 +67,24 @@ static bool debug_show_vram = false;
 static bool is_fullscreen = false;
 #endif
 
+#ifdef __SWITCH__
+// The window is the whole screen: 1280x720 handheld, 1920x1080 docked.
+// A 1280x960 window is squeezed into the screen and shows letterboxed.
+static int DefaultFrontSize(bool height) {
+    const SDL_DisplayMode* mode =
+        SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
+    if (!mode) {
+        return height ? 720 : 1280;
+    }
+    return height ? mode->h : mode->w;
+}
+#define DEFAULT_FRONT_W DefaultFrontSize(false)
+#define DEFAULT_FRONT_H DefaultFrontSize(true)
+#else
 // defaults to better support integer scaling
 #define DEFAULT_FRONT_W 1280
 #define DEFAULT_FRONT_H 960
+#endif
 
 typedef struct {
     int w, h;
