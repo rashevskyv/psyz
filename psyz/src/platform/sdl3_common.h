@@ -344,6 +344,11 @@ PsyzRect Psyz_VideoGetDrawArea(void) {
     return ResolveVideoLayout().screen;
 }
 
+PsyzRect Psyz_VideoGetPresentArea(void) {
+    Psyz_VideoGetDisplaySize();
+    return ResolveVideoLayout().present;
+}
+
 // In native mode each framebuffer gets a canvas: primitives drawn inside a
 // framebuffer land on its canvas and get copied back to VRAM before reads.
 // This avoids the need of expanding the emulated PS1 VRAM.

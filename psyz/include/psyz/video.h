@@ -257,6 +257,14 @@ PsyzAnchor Psyz_VideoGetAnchor(void);
 PsyzRect Psyz_VideoGetDrawArea(void);
 
 /**
+ * @brief Where the draw area lands on the display, in display pixels
+ *
+ * Together with Psyz_VideoGetDrawArea() it maps a window or touch position
+ * to game coordinates. SDL3 backends only.
+ */
+PsyzRect Psyz_VideoGetPresentArea(void);
+
+/**
  * @brief Set the internal rendering resolution multiplier (default: AUTO)
  *
  * Internally multiplies horizontal and vertical resolution, giving 3D
