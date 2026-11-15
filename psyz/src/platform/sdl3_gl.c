@@ -1689,21 +1689,29 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
     ConvertRgb5551ToRgba8888((const u16*)p, buf, count);
 
     // an image touching the framebuffer being drawn only writes VRAM inside
-    // it and its canvas gets all of it, so the overhang keeps nearby VRAM
+    // it and its canvas gets all of it, so the overhang keeps nearby VRAM.
+    // PrepareCanvas may write an old canvas back to VRAM: call it before
+    // the VRAM upload, or that old picture replaces the new image.
     int fb_index =
         layout.native ? FindFbContaining(scissor_rect.x, scissor_rect.y) : -1;
     SDL_Rect fb = fb_index >= 0 ? GetFbRect(fb_index) : vram;
     if (fb_index >= 0 && SDL_HasRectIntersection(&area, &fb)) {
+        bool canvas = PrepareCanvas(&layout, fb_index);
         UploadVramPart(rect, buf, fb);
-        if (PrepareCanvas(&layout, fb_index)) {
+        if (canvas) {
             CanvasUploadImage(&layout, fb_index, rect, buf);
         }
         return;
     }
-    UploadVramPart(rect, buf, vram);
+    bool canvas[FB_COUNT] = {false};
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
         fb = GetFbRect(i);
-        if (SDL_HasRectIntersection(&area, &fb) && PrepareCanvas(&layout, i)) {
+        canvas[i] = SDL_HasRectIntersection(&area, &fb) &&
+                    PrepareCanvas(&layout, i);
+    }
+    UploadVramPart(rect, buf, vram);
+    for (int i = 0; layout.native && i < fb_origin_count; i++) {
+        if (canvas[i]) {
             CanvasUploadImage(&layout, i, rect, buf);
         }
     }
