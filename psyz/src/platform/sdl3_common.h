@@ -851,7 +851,12 @@ static void AddGamepad(SDL_JoystickID id) {
     gamepads[i].id = id;
     gamepads[i].dev = dev;
     gamepads[i].name = SDL_GetGamepadName(dev);
-    INFOF("connected %s", gamepads[i].name);
+    INFOF("connected %s (type %s, rumble %s)", gamepads[i].name,
+          SDL_GetGamepadStringForType(SDL_GetGamepadType(dev)),
+          SDL_GetBooleanProperty(SDL_GetGamepadProperties(dev),
+                                 SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)
+              ? "yes"
+              : "no");
     UpdatePlatformTouchControls();
 }
 
@@ -878,6 +883,12 @@ static void RemoveGamepad(SDL_JoystickID id) {
 void MyPadInit(int mode) {
     (void)mode;
     if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
+        // extra mappings (SDL's gamecontrollerdb format) next to the program;
+        // SDL ignores a missing file
+        if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) {
+            SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE,
+                        "gamecontrollerdb.txt");
+        }
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
             ERRORF("failed to initialize SDL_INIT_GAMEPAD");
             return;
