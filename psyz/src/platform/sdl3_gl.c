@@ -28,6 +28,7 @@
 #include "sdl3_common.h"
 #include "sdl3_draw.h"
 #include "rgb24.h"
+#include "hdtex.h"
 static bool display_rgb24;
 static GLuint rgb24_texture, rgb24_fbo;
 static bool rgb24_dirty = true;
@@ -51,6 +52,7 @@ static const char vertex_shader_body[] = {
     "uniform vec2 drawOffset, halfPixel, targetSize;\n"
     "out vec4 vertexColor;\n"
     "out vec2 rawUV;\n"
+    "out vec2 hdUV;\n" // the unshifted UV, for the HD texture
     "flat out uint tpage;\n"
     "flat out uint clut;\n"
     // Pre-computed pixel shader parameters
@@ -80,6 +82,7 @@ static const char vertex_shader_body[] = {
     "    tpage = texWord & 0x1FFu;\n"
     "    dither = (texWord & 0x4000u) != 0u ? 1u : 0u;\n"
     "    rawUV = tex.xy + shift - halfPixel;\n"
+    "    hdUV = tex.xy;\n"
     // Determine texture mode and pre-compute parameters
     "    subPixelMask = 0u;\n"
     "    texelShift = 0u;\n"
@@ -125,6 +128,11 @@ static const char fragment_shader_body[] = {
     "flat in ivec2 pageBase;\n"
     "flat in uvec4 texWindow;\n"
     "uniform sampler2D texVram;\n"
+    "in vec2 hdUV;\n"
+    "uniform sampler2D texHd;\n" // the PNG of an HD primitive, unit 1
+    "uniform int hdOn;\n"
+    "uniform vec4 hdMap;\n"   // HD rect origin and size, in page texels
+    "uniform vec4 hdClamp;\n" // primitive UV box, in PNG coordinates
     "\n"
     "uvec2 resolveTexel() {\n"
     "    vec2 uv = rawUV + 1.0 / 512.0;\n"
@@ -155,6 +163,12 @@ static const char fragment_shader_body[] = {
     "}\n"
     "\n"
     "void main() {\n"
+    // sampled before any texel-dependent branch: mipmaps need derivatives
+    "    vec4 hd = vec4(0.0);\n"
+    "    if (hdOn != 0) {\n"
+    "        hd = texture(texHd, clamp((hdUV - hdMap.xy) / hdMap.zw,\n"
+    "                                  hdClamp.xy, hdClamp.zw));\n"
+    "    }\n"
     "    vec4 texColor;\n"
     "    if (textureMode == 0u) {\n" // untextured
     "        texColor = vec4(1, 1, 1, 2);\n"
@@ -171,6 +185,25 @@ static const char fragment_shader_body[] = {
     "        ivec2 clutBase = ivec2((clut % 64u) * 16u, clut / 64u);\n"
     "        texColor = texelFetch(texVram, clutBase + ivec2(colorIdx, 0), "
     "0);\n"
+    "    }\n"
+    // HD: PNG alpha replaces the 0000 texel test, the stock texel gives STP;
+    // premultiplied PNG colour, vertex colour 0x80 = 1.0, no 5-bit steps
+    "    if (hdOn != 0) {\n"
+    "        bool semi = vertexColor.a < 0.75 &&\n"
+    "                    (texColor.a > 0.0 || texColor == vec4(0, 0, 0, 0));\n"
+    "        vec3 rgb = min(hd.rgb * vertexColor.rgb * (127.5 / 128.0),\n"
+    "                       vec3(hd.a));\n"
+    "        uint hdAbr = (tpage & 0x60u) >> 5u;\n"
+    "        if (!semi) {\n"
+    "            FragColor = vec4(rgb, hd.a);\n"
+    "        } else if (hdAbr == 0u) {\n"
+    "            FragColor = vec4(rgb * 0.5, hd.a * 0.5);\n"
+    "        } else if (hdAbr == 1u) {\n"
+    "            FragColor = vec4(rgb, 0.0);\n"
+    "        } else {\n"
+    "            FragColor = vec4(rgb * 0.25, 0.0);\n"
+    "        }\n"
+    "        return;\n"
     "    }\n"
     // check for full transparency
     "    if (texColor == vec4(0, 0, 0, 0)) {\n"
@@ -234,6 +267,7 @@ static GLint uniform_tex_vram = 0;
 static GLint uniform_draw_offset = 0;
 static GLint uniform_half_pixel = 0;
 static GLint uniform_target_size = 0;
+static GLint uniform_hd_on = -1, uniform_hd_map = -1, uniform_hd_clamp = -1;
 static GLuint vram_texture;
 static GLuint vram_fbo = 0;
 static GLuint scratch_texture = 0;
@@ -436,6 +470,16 @@ bool InitPlatform(void) {
     uniform_draw_offset = glGetUniformLocation(shader_program, "drawOffset");
     uniform_half_pixel = glGetUniformLocation(shader_program, "halfPixel");
     uniform_target_size = glGetUniformLocation(shader_program, "targetSize");
+    uniform_hd_on = glGetUniformLocation(shader_program, "hdOn");
+    uniform_hd_map = glGetUniformLocation(shader_program, "hdMap");
+    uniform_hd_clamp = glGetUniformLocation(shader_program, "hdClamp");
+    glUniform1i(glGetUniformLocation(shader_program, "texHd"), 1);
+    glUniform1i(uniform_hd_on, 0);
+    {
+        GLint max_size = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+        INFOF("GL_MAX_TEXTURE_SIZE %d", max_size);
+    }
 
     glUniform1i(uniform_tex_vram, 0);
     glUniform2f(uniform_draw_offset, 0, 0);
@@ -604,14 +648,22 @@ static void ApplyPendingInternalRes(void) {
     if (!sdl3_window || !is_platform_init_successful) {
         return;
     }
-    if (internal_res_auto) {
+    // HD primitives in the last frames: output resolution, or the PNG
+    // pixels are lost on a 1x canvas
+    const bool hd_forced = hd_recent > 0 && !hd_res_failed;
+    unsigned want = set_internal_res;
+    if (internal_res_auto || hd_forced) {
         VideoLayout layout = ResolveVideoLayout();
-        set_internal_res = GetAutoInternalRes(&layout);
+        unsigned a = GetAutoInternalRes(&layout);
+        if (internal_res_auto) {
+            set_internal_res = a;
+        }
+        want = MAX(a, set_internal_res);
     }
-    if (set_internal_res == internal_res) {
+    if (want == internal_res) {
         return;
     }
-    unsigned n = AdjustInternalRes(set_internal_res);
+    unsigned n = AdjustInternalRes(want);
     if (n == internal_res) {
         return;
     }
@@ -622,8 +674,12 @@ static void ApplyPendingInternalRes(void) {
 #endif
     if (need_separate_target && !CreateScaledVramFbo(n)) {
         n = 1;
-        set_internal_res = 1;
-        internal_res_auto = false;
+        if (hd_forced) {
+            hd_res_failed = true; // HD stays at 1x, no retry every frame
+        } else {
+            set_internal_res = 1;
+            internal_res_auto = false;
+        }
     }
     if (need_separate_target && HasSeparateDrawTarget()) {
         // scale native VRAM to scaled VRAM according to internal resolution
@@ -890,7 +946,6 @@ static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
-    ApplyPendingInternalRes();
 
     VideoLayout layout = ResolveVideoLayout();
     const bool native_present =
@@ -953,6 +1008,15 @@ static void PlatformBackend_Present(void) {
     glFinish(); // fix: black screen on Windows+Nvidia
     finish_time = SDL_GetPerformanceCounter();
     SDL_GL_SwapWindow(sdl3_window);
+
+    // after the swap: the shown frame keeps its canvas, the next frame draws
+    // a fresh one at the new resolution (no frame with black side bars)
+    Hd_EndFrame();
+    hd_frame++;
+    ApplyPendingInternalRes();
+    if (hd_recent > 0) {
+        hd_recent--;
+    }
 
     BindDrawFbo();
     glBindTexture(GL_TEXTURE_2D, vram_texture);
@@ -1313,6 +1377,31 @@ static void Draw_InitBuffer() {
     glBindVertexArray(0);
 }
 
+// an HD primitive is a draw call of its own: draw order stays exact
+static void Draw_EnqueuePrim(int nv, int ni) {
+    const HdDraw* hd =
+        hd_count || hd_dump_dir ? Hd_MatchPrim(vertex_cur, nv) : NULL;
+    if (!hd) {
+        Draw_EnqueueBuffer(nv, ni);
+        return;
+    }
+    if (n_vertices) {
+        Vertex tv[4];
+        unsigned short ti[6];
+        memcpy(tv, vertex_cur, sizeof(*tv) * nv);
+        for (int i = 0; i < ni; i++) {
+            ti[i] = (unsigned short)(index_cur[i] - n_vertices);
+        }
+        Draw_FlushBuffer();
+        memcpy(vertex_cur, tv, sizeof(*tv) * nv);
+        memcpy(index_cur, ti, sizeof(*ti) * ni);
+    }
+    Draw_EnqueueBuffer(nv, ni);
+    hd_cur = hd;
+    Draw_FlushBuffer();
+    hd_cur = NULL;
+}
+
 int Draw_PushPrim(u_long* packets, int max_len) {
     int len = max_len;
     int code = (int)(*packets >> 24) & 0xFF;
@@ -1392,7 +1481,7 @@ int Draw_PushPrim(u_long* packets, int max_len) {
             }
 
             SET_TC_ALL(vertex_cur, tpage, clut);
-            Draw_EnqueueBuffer(nVertices, nIndices);
+            Draw_EnqueuePrim(nVertices, nIndices);
         } else {
             // shouldn't happen on a normal PSX application
             WARNF("code %02X not supported", code);
@@ -1579,7 +1668,7 @@ int Draw_PushPrim(u_long* packets, int max_len) {
         index_cur[4] = n_vertices + 3;
         index_cur[5] = n_vertices + 2;
         SET_TC_ALL(vertex_cur, tpage, clut);
-        Draw_EnqueueBuffer(4, 6);
+        Draw_EnqueuePrim(4, 6);
     }
     return max_len - len;
 }
@@ -1610,6 +1699,7 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
+    Hd_ShadowClear(rect, r, g, b);
     r = To15BitChannel(r);
     g = To15BitChannel(g);
     b = To15BitChannel(b);
@@ -1666,6 +1756,7 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
               rect->y, rect->w, rect->h);
         return;
     }
+    Hd_ShadowLoad(rect, (const u16*)p);
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
@@ -1817,6 +1908,7 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
         WARNF("nothing to copy");
         return;
     }
+    Hd_ShadowMove(src_x, src_y, dst_x, dst_y, copy_w, copy_h);
     const VideoLayout layout = ResolveVideoLayout();
     if (layout.native) {
         SyncDirtyCanvases(&(SDL_Rect){src_x, src_y, copy_w, copy_h});
@@ -1961,6 +2053,14 @@ void Draw_FlushBuffer(void) {
         glUniform2f(uniform_target_size, (float)target_size.w / grid_scale_x,
                     (float)target_size.h);
     }
+    glUniform1i(uniform_hd_on, hd_cur != NULL);
+    if (hd_cur) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, hd_cur->tex);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform4fv(uniform_hd_map, 1, hd_cur->map);
+        glUniform4fv(uniform_hd_clamp, 1, hd_cur->clamp);
+    }
     int prim_size = 3;
     int start = 0;
     while (start < n_indices) {
@@ -1998,6 +2098,9 @@ void Draw_FlushBuffer(void) {
         glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
         RestoreDrawTarget();
     } else {
+        // a draw into VRAM: an HD rect under it no longer holds its upload
+        Hd_Mark(scissor_rect.x, scissor_rect.y, scissor_rect.w, scissor_rect.h,
+                true);
         SyncScaledVramToNative();
         if (!HasSeparateDrawTarget()) {
             MarkRgb24Dirty(

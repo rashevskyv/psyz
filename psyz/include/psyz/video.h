@@ -332,6 +332,26 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h);
  */
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 
+/**
+ * @brief Index the HD texture PNG files of a folder (sdl3_gl only)
+ *
+ * Name: <text>__<x>_<y>_<w>x<h>_<bpp>_<hash8>[_c<clut8>].png, the rect in
+ * VRAM halfwords, hash and clut FNV-1a 32 of the rect rows and CLUT words.
+ * A primitive that samples inside the rect while it holds that content
+ * draws the PNG. A key found in an earlier folder wins.
+ *
+ * @return number of files added
+ */
+int Psyz_HdTexAddDir(const char* dir);
+
+/**
+ * @brief Write the sampled VRAM rects as PNG files named by their key
+ *
+ * @param dir output folder, NULL to stop
+ * @return 0 on success
+ */
+int Psyz_HdTexDump(const char* dir);
+
 #ifdef __cplusplus
 }
 #endif
