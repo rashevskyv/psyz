@@ -857,6 +857,9 @@ struct Gamepad {
 };
 static bool is_pads_init = false;
 static struct Gamepad gamepads[16] = {0};
+// the gamepad that gave the last input or connected last (Psyz_PadsFamily);
+// SDL_GAMEPAD_TYPE_COUNT: none yet
+static SDL_GamepadType active_type = SDL_GAMEPAD_TYPE_COUNT;
 
 static void UpdatePlatformTouchControls(void) {
 #ifdef PLATFORM_IOS
@@ -889,6 +892,7 @@ static void AddGamepad(SDL_JoystickID id) {
     gamepads[i].id = id;
     gamepads[i].dev = dev;
     gamepads[i].name = SDL_GetGamepadName(dev);
+    active_type = SDL_GetGamepadType(dev);
     INFOF("connected %s (type %s, rumble %s)", gamepads[i].name,
           SDL_GetGamepadStringForType(SDL_GetGamepadType(dev)),
           SDL_GetBooleanProperty(SDL_GetGamepadProperties(dev),
@@ -915,6 +919,9 @@ static void RemoveGamepad(SDL_JoystickID id) {
         gamepads[i] = gamepads[i + 1];
     }
     gamepads[LEN(gamepads) - 1] = (struct Gamepad){0};
+    if (gamepads[0].dev) {
+        active_type = SDL_GetGamepadType(gamepads[0].dev);
+    }
     UpdatePlatformTouchControls();
 }
 
@@ -945,86 +952,182 @@ void MyPadInit(int mode) {
     UpdatePlatformTouchControls();
 }
 
-static u_long keyb_p1[] = {
-    SDL_SCANCODE_W,         // PAD_L2
-    SDL_SCANCODE_E,         // PAD_R2
-    SDL_SCANCODE_Q,         // PAD_L1
-    SDL_SCANCODE_R,         // PAD_R1
-    SDL_SCANCODE_S,         // PAD_TRIANGLE
-    SDL_SCANCODE_D,         // PAD_CIRCLE
-    SDL_SCANCODE_X,         // PAD_CROSS
-    SDL_SCANCODE_Z,         // PAD_SQUARE
-    SDL_SCANCODE_BACKSPACE, // PAD_SELECT
-    SDL_SCANCODE_1,         // PAD_L3
-    SDL_SCANCODE_2,         // PAD_R3
-    SDL_SCANCODE_RETURN,    // PAD_START
-    SDL_SCANCODE_UP,        // PAD_UP
-    SDL_SCANCODE_RIGHT,     // PAD_RIGHT
-    SDL_SCANCODE_DOWN,      // PAD_DOWN
-    SDL_SCANCODE_LEFT,      // PAD_LEFT
+// Gamepad codes: the SDL buttons, then the two triggers.
+#define TRIGGER_L SDL_GAMEPAD_BUTTON_COUNT
+#define TRIGGER_R (SDL_GAMEPAD_BUTTON_COUNT + 1)
+#define GAMEPAD_CODES (SDL_GAMEPAD_BUTTON_COUNT + 2)
+
+// The host input of each PS button (bit b of the pad word): an SDL scancode
+// of player 1's keyboard, a gamepad button by position. Psyz_PadsMap.
+static const int pad_map_default[2][PSYZ_PAD_BUTTONS] = {
+    {SDL_SCANCODE_W, SDL_SCANCODE_E, SDL_SCANCODE_Q, SDL_SCANCODE_R,
+     SDL_SCANCODE_S, SDL_SCANCODE_D, SDL_SCANCODE_X, SDL_SCANCODE_Z,
+     SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_1, SDL_SCANCODE_2,
+     SDL_SCANCODE_RETURN, SDL_SCANCODE_UP, SDL_SCANCODE_RIGHT,
+     SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT},
+    {TRIGGER_L, TRIGGER_R, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+     SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH,
+     SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_SOUTH,
+     SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_BACK,
+     SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+     SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_DPAD_UP,
+     SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+     SDL_GAMEPAD_BUTTON_DPAD_LEFT},
 };
-static unsigned int PadRead_Keyboard(u_long* config, int config_len) {
-    const bool* keyb = SDL_GetKeyboardState(NULL);
+static int pad_map[2][PSYZ_PAD_BUTTONS];
+static bool pad_map_ready;
+
+void Psyz_PadsMapReset(void) {
+    memcpy(pad_map, pad_map_default, sizeof(pad_map));
+    pad_map_ready = true;
+}
+
+int Psyz_PadsMap(PsyzInputDevice dev, int bit, int code) {
+    int old, codes = dev == PSYZ_INPUT_KEY ? SDL_SCANCODE_COUNT : GAMEPAD_CODES;
+    if ((dev != PSYZ_INPUT_KEY && dev != PSYZ_INPUT_GAMEPAD) || bit < 0 ||
+        bit >= PSYZ_PAD_BUTTONS) {
+        return PSYZ_INPUT_UNKNOWN;
+    }
+    if (!pad_map_ready) {
+        Psyz_PadsMapReset();
+    }
+    old = pad_map[dev][bit];
+    if (code >= PSYZ_INPUT_NONE && code < codes) {
+        pad_map[dev][bit] = code;
+    }
+    return old;
+}
+
+static bool GamepadHeld(SDL_Gamepad* d, int code) {
+    if (code == TRIGGER_L || code == TRIGGER_R) {
+        return SDL_GetGamepadAxis(d, code == TRIGGER_L
+                                         ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                         : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >
+               8000;
+    }
+    return code >= 0 && SDL_GetGamepadButton(d, (SDL_GamepadButton)code);
+}
+
+int Psyz_PadsHeld(PsyzInputDevice dev) {
+    int i, j, n = 0;
+    if (dev == PSYZ_INPUT_KEY) {
+        const bool* k = SDL_GetKeyboardState(&n);
+        for (i = 1; k && i < n; i++) {
+            if (k[i]) {
+                return i;
+            }
+        }
+        return PSYZ_INPUT_NONE;
+    }
+    for (j = 0; j < LEN(gamepads) && gamepads[j].dev; j++) {
+        for (i = 0; i < GAMEPAD_CODES; i++) {
+            if (GamepadHeld(gamepads[j].dev, i)) {
+                return i;
+            }
+        }
+    }
+    return PSYZ_INPUT_NONE;
+}
+
+const char* Psyz_PadsInputName(PsyzInputDevice dev, int code) {
+    static char num[16];
+    const char* s = NULL;
+    if (code < 0) {
+        return "none";
+    }
+    if (dev == PSYZ_INPUT_KEY) {
+        s = SDL_GetScancodeName((SDL_Scancode)code);
+    } else if (code == TRIGGER_L || code == TRIGGER_R) {
+        s = SDL_GetGamepadStringForAxis(code == TRIGGER_L
+                                            ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                            : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    } else {
+        s = SDL_GetGamepadStringForButton((SDL_GamepadButton)code);
+    }
+    if (s && *s) {
+        return s;
+    }
+    SDL_snprintf(num, sizeof(num), "#%d", code);
+    return num;
+}
+
+int Psyz_PadsInputFromName(PsyzInputDevice dev, const char* name) {
+    SDL_GamepadButton b;
+    SDL_GamepadAxis a;
+    SDL_Scancode k;
+    if (!SDL_strcasecmp(name, "none")) {
+        return PSYZ_INPUT_NONE;
+    }
+    if (name[0] == '#' && name[1]) {
+        int code = SDL_atoi(name + 1);
+        return code >= 0 && code < (dev == PSYZ_INPUT_KEY ? SDL_SCANCODE_COUNT
+                                                          : GAMEPAD_CODES)
+                   ? code
+                   : PSYZ_INPUT_UNKNOWN;
+    }
+    if (dev == PSYZ_INPUT_KEY) {
+        k = SDL_GetScancodeFromName(name);
+        return k != SDL_SCANCODE_UNKNOWN ? (int)k : PSYZ_INPUT_UNKNOWN;
+    }
+    b = SDL_GetGamepadButtonFromString(name);
+    if (b != SDL_GAMEPAD_BUTTON_INVALID) {
+        return (int)b;
+    }
+    a = SDL_GetGamepadAxisFromString(name);
+    return a == SDL_GAMEPAD_AXIS_LEFT_TRIGGER    ? TRIGGER_L
+           : a == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? TRIGGER_R
+                                                 : PSYZ_INPUT_UNKNOWN;
+}
+
+PsyzPadFamily Psyz_PadsFamily(void) {
+    switch (active_type) {
+    case SDL_GAMEPAD_TYPE_COUNT:
+        return PSYZ_PAD_FAMILY_NONE;
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5:
+        return PSYZ_PAD_FAMILY_PLAYSTATION;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        return PSYZ_PAD_FAMILY_NINTENDO;
+    default:
+        return PSYZ_PAD_FAMILY_XBOX;
+    }
+}
+
+static unsigned int PadRead_Keyboard(void) {
+    int n = 0;
+    const bool* keyb = SDL_GetKeyboardState(&n);
     unsigned int r = 0;
-    for (int i = 0; i < config_len; i++) {
-        if (keyb[config[i]]) {
-            r |= 1UL << i;
+    if (!pad_map_ready) {
+        Psyz_PadsMapReset();
+    }
+    for (int i = 0; keyb && i < PSYZ_PAD_BUTTONS; i++) {
+        int c = pad_map[PSYZ_INPUT_KEY][i];
+        if (c >= 0 && c < n && keyb[c]) {
+            r |= 1U << i;
         }
     }
     return r;
 }
+
 static unsigned int PadRead_Gamepad(struct Gamepad* g) {
+    unsigned int r = 0;
     if (!g || !g->dev) {
         return 0;
     }
-    unsigned int r = 0;
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_NORTH)) {
-        r |= PADRup;
+    if (!pad_map_ready) {
+        Psyz_PadsMapReset();
     }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_SOUTH)) {
-        r |= PADRdown;
+    for (int i = 0; i < PSYZ_PAD_BUTTONS; i++) {
+        if (GamepadHeld(g->dev, pad_map[PSYZ_INPUT_GAMEPAD][i])) {
+            r |= 1U << i;
+        }
     }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_WEST)) {
-        r |= PADRleft;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_EAST)) {
-        r |= PADRright;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_DPAD_UP)) {
-        r |= PADLup;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_DPAD_DOWN)) {
-        r |= PADLdown;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_DPAD_LEFT)) {
-        r |= PADLleft;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) {
-        r |= PADLright;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
-        r |= PADn;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
-        r |= PADl;
-    }
-    if (SDL_GetGamepadAxis(g->dev, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000) {
-        r |= PADo;
-    }
-    if (SDL_GetGamepadAxis(g->dev, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000) {
-        r |= PADm;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
-        r |= PADi;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
-        r |= PADj;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_START)) {
-        r |= PADh;
-    }
-    if (SDL_GetGamepadButton(g->dev, SDL_GAMEPAD_BUTTON_BACK)) {
-        r |= PADk;
+    if (r) {
+        active_type = SDL_GetGamepadType(g->dev);
     }
     return r;
 }
@@ -1042,7 +1145,7 @@ static unsigned int SinglePadRead(int id) {
     u_long pressed = 0;
     if (id == 0) {
         if (SDL_HasKeyboard()) {
-            pressed |= PadRead_Keyboard(keyb_p1, LEN(keyb_p1));
+            pressed |= PadRead_Keyboard();
         }
 #ifdef PLATFORM_IOS
         pressed |= Psyz_IosReadTouchControls();

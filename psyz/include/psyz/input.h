@@ -74,6 +74,70 @@ void Psyz_PadsGet(int port, char* dst, int len);
  */
 void Psyz_PadsSet(int port, const char* src, int len);
 
+/** PS buttons of a pad word: bit b of the libetc pad data (0 L2, 1 R2,
+ * 2 L1, 3 R1, 4 Triangle, 5 Circle, 6 Cross, 7 Square, 8 Select, 9 L3,
+ * 10 R3, 11 Start, 12 Up, 13 Right, 14 Down, 15 Left). */
+#define PSYZ_PAD_BUTTONS 16
+
+/** The host side of a remap: keyboard keys (SDL scancodes) of player 1, or
+ * the gamepad buttons and triggers of every gamepad. */
+typedef enum {
+    PSYZ_INPUT_KEY,
+    PSYZ_INPUT_GAMEPAD,
+} PsyzInputDevice;
+
+#define PSYZ_INPUT_NONE (-1)    /**< no host input */
+#define PSYZ_INPUT_QUERY (-2)   /**< Psyz_PadsMap: read, do not change */
+#define PSYZ_INPUT_UNKNOWN (-3) /**< an invalid argument or name */
+
+/**
+ * @brief Map a host input to a PS button
+ *
+ * @param dev Keyboard or gamepad
+ * @param bit PS button, 0 .. PSYZ_PAD_BUTTONS - 1
+ * @param code Host input code, PSYZ_INPUT_NONE, or PSYZ_INPUT_QUERY
+ * @return The previous code, or PSYZ_INPUT_UNKNOWN on invalid arguments
+ */
+int Psyz_PadsMap(PsyzInputDevice dev, int bit, int code);
+
+/** @brief The default map: keyboard and gamepad buttons by position. */
+void Psyz_PadsMapReset(void);
+
+/**
+ * @brief A host input held now, for a remap page
+ * @return The lowest code held on @p dev (any gamepad), or PSYZ_INPUT_NONE
+ */
+int Psyz_PadsHeld(PsyzInputDevice dev);
+
+/**
+ * @brief The name of a host input code
+ *
+ * Keys: the SDL scancode name ("X", "Return", "Left Shift"). Gamepad: the
+ * SDL button name by position ("a" bottom, "b" right, "x" left, "y" top,
+ * "leftshoulder", "lefttrigger", "dpup", ...). "none" for PSYZ_INPUT_NONE,
+ * "#<code>" for a code without a name.
+ */
+const char* Psyz_PadsInputName(PsyzInputDevice dev, int code);
+
+/** @brief The code of a Psyz_PadsInputName name, or PSYZ_INPUT_UNKNOWN */
+int Psyz_PadsInputFromName(PsyzInputDevice dev, const char* name);
+
+/** The maker family of a gamepad, for the button marks a game shows. */
+typedef enum {
+    PSYZ_PAD_FAMILY_NONE, /**< no gamepad seen yet */
+    PSYZ_PAD_FAMILY_PLAYSTATION,
+    PSYZ_PAD_FAMILY_XBOX, /**< also generic and unknown gamepads */
+    PSYZ_PAD_FAMILY_NINTENDO,
+} PsyzPadFamily;
+
+/**
+ * @brief The family of the gamepad in use
+ *
+ * The gamepad that gave the last input; a gamepad counts from its
+ * connection. Keyboard input keeps the last family.
+ */
+PsyzPadFamily Psyz_PadsFamily(void);
+
 #ifdef __cplusplus
 }
 #endif
