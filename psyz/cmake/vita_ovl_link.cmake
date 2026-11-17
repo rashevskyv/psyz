@@ -37,12 +37,28 @@ function(run)
     endif()
 endfunction()
 
+if(COFF)
+    # MinGW: `ld -r -T` writes a broken COFF object. A plain `ld -r` merges
+    # .data and .bss by name; renamed to .data$<x> / .bss$<x>, the final link
+    # keeps each one contiguous inside the .data / .bss of the image.
+    set(_data_sec ".data$psyzovl_${NAME}")
+    set(_bss_sec ".bss$psyzovl_${NAME}")
+    run(${LD} -r -d -o "${_tmp}.merged.o" ${_objs})
+    run(${OBJCOPY}
+        --rename-section .data=${_data_sec}
+        --rename-section .bss=${_bss_sec}
+        --remove-section .drectve # -export: of the renamed entry points
+        --keep-global-symbol=psyz_module_start
+        --keep-global-symbol=psyz_module_stop
+        "${_tmp}.merged.o" "${_tmp}.local.o")
+else()
 # -d allocates COMMON symbols, so they land in the bss section
 run(${LD} -r -d -T "${_tmp}.ld" -o "${_tmp}.merged.o" ${_objs})
 run(${OBJCOPY}
     --keep-global-symbol=psyz_module_start
     --keep-global-symbol=psyz_module_stop
     "${_tmp}.merged.o" "${_tmp}.local.o")
+endif()
 
 # section sizes, from lines like:
 # "  3 psyzovl_st0_data 00001234  00000000  00000000  00000040  2**2"
@@ -53,10 +69,12 @@ if(NOT _rc EQUAL 0)
 endif()
 set(_data_len 0)
 set(_bss_len 0)
-if(_hdr MATCHES "[ \t]${_data_sec}[ \t]+([0-9a-fA-F]+)")
+string(REGEX REPLACE "([.$])" "\\\\\\1" _data_re "${_data_sec}")
+string(REGEX REPLACE "([.$])" "\\\\\\1" _bss_re "${_bss_sec}")
+if(_hdr MATCHES "[ \t]${_data_re}[ \t]+([0-9a-fA-F]+)")
     math(EXPR _data_len "0x${CMAKE_MATCH_1}")
 endif()
-if(_hdr MATCHES "[ \t]${_bss_sec}[ \t]+([0-9a-fA-F]+)")
+if(_hdr MATCHES "[ \t]${_bss_re}[ \t]+([0-9a-fA-F]+)")
     math(EXPR _bss_len "0x${CMAKE_MATCH_1}")
 endif()
 

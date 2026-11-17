@@ -40,7 +40,10 @@ function(build_unresolved _defs _table)
 #include <stddef.h>
 
 ${_defs}
-// pairs of module name and its unresolved symbols, NULL-terminated
+// pairs of module name and its unresolved symbols, NULL-terminated.
+// extern: the link driver may compile this as C++, where a const has
+// internal linkage
+extern const char* const g_PsyzVitaUnresolved[];
 const char* const g_PsyzVitaUnresolved[] = {
 ${_table}    NULL,
 };

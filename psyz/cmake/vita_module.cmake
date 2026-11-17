@@ -51,6 +51,7 @@ function(psyz_vita_module target)
         -DLD=${CMAKE_LINKER}
         -DOBJCOPY=${CMAKE_OBJCOPY}
         -DOBJDUMP=${CMAKE_OBJDUMP}
+        -DCOFF=${WIN32}
         -P ${PSYZ_VITA_OVL_LINK_SCRIPT}
         DEPENDS ${target} $<TARGET_OBJECTS:${target}> "${_rsp}"
         ${PSYZ_VITA_OVL_LINK_SCRIPT}
