@@ -306,6 +306,29 @@ static bool Hd_Load(HdFile* f) {
     return true;
 }
 
+int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
+    for (int ri = 0; ri < hd_rect_count; ri++) {
+        HdRect* r = &hd_rects[ri];
+        if (r->x != x || r->y != y || r->w != w || r->h != h ||
+            r->bpp != bpp || r->poisoned) {
+            continue;
+        }
+        if (r->dirty) {
+            r->hash = Hd_Fnv(r->x, r->y, r->w, r->h);
+            r->dirty = false;
+        }
+        for (int i = 0; i < hd_count; i++) {
+            HdFile* f = &hd_files[i];
+            if (f->rect == ri && f->hash == r->hash && Hd_Load(f)) {
+                *tw = f->tw;
+                *th = f->th;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void Hd_LogMiss(int ri, u32 hash, u32 clut) {
     const HdRect* r = &hd_rects[ri];
     for (int i = 0; i < hd_logged_count; i++) {

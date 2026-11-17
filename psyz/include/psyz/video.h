@@ -345,6 +345,16 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 int Psyz_HdTexAddDir(const char* dir);
 
 /**
+ * @brief Size of the HD PNG for a VRAM rect with its current content
+ *
+ * The rect must be the one in the file name. Any PNG size up to 2048 maps
+ * to the whole rect, so a caller can draw a wider picture (16:9) wider.
+ *
+ * @return 1 and the PNG size in tw, th; 0 when no file is loaded for it
+ */
+int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th);
+
+/**
  * @brief Write the sampled VRAM rects as PNG files named by their key
  *
  * @param dir output folder, NULL to stop
