@@ -81,9 +81,9 @@ static int DefaultFrontSize(bool height) {
 #define DEFAULT_FRONT_W DefaultFrontSize(false)
 #define DEFAULT_FRONT_H DefaultFrontSize(true)
 #else
-// defaults to better support integer scaling
+// 16:9, like the Switch screen; 720 = 3 x 240 keeps integer scaling
 #define DEFAULT_FRONT_W 1280
-#define DEFAULT_FRONT_H 960
+#define DEFAULT_FRONT_H 720
 #endif
 
 typedef struct {
