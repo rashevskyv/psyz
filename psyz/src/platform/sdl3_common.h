@@ -219,6 +219,8 @@ static Uint64 frame_deadline = 0; // when the frame limiter releases the frame
 static PsyzVsyncMode vsync_mode = PSYZ_VSYNC_AUTO;
 static PsyzDitherMode dither_mode = PSYZ_DITHER_AUTO;
 static bool use_driver_vsync = false;
+static double driver_frame_time_us = 1000000.0 / VSYNC_NTSC; // screen period
+static int gpu_stats_sleeps; // timer waits since the last PSYZ_FPS_LOG line
 static PsyzVideoStats gpu_stats = {0};
 
 static void PollEvents(void);
@@ -508,6 +510,7 @@ static double GetElapsedMicroseconds(Uint64 start, Uint64 end) {
 static void ConfigureVSync(double target_fps) {
     if (vsync_mode == PSYZ_VSYNC_ON) {
         use_driver_vsync = PlatformBackend_SetDriverVsync(true);
+        driver_frame_time_us = 1000000.0 / target_fps;
         INFOF("vsync forced ON (driver VSync)");
         return;
     }
@@ -541,6 +544,7 @@ static void ConfigureVSync(double target_fps) {
 
     if (can_use_driver_vsync && PlatformBackend_SetDriverVsync(true)) {
         use_driver_vsync = true;
+        driver_frame_time_us = 1000000.0 / detected_framerate;
         INFOF("detected %.2f Hz monitor, use driver VSync", detected_framerate);
     } else {
         PlatformBackend_SetDriverVsync(false);
@@ -667,8 +671,9 @@ static void Sdl3Common_Shutdown(void) {
 }
 
 // Paces `frames` vertical blanks since the previous call. Driver VSync
-// already waited for one in the present and repeats it for the rest, the
-// frame limiter uses the timer instead.
+// already waited for one in the present and repeats it for the rest. The
+// timer paces the game in both modes: a swap alone runs it at the screen's
+// rate, 120 Hz after a mode change or on a screen that reports 60 Hz.
 static void WaitForNextFrame(int frames) {
     double target_us = target_frame_time_us * frames;
 
@@ -682,6 +687,9 @@ static void WaitForNextFrame(int frames) {
         for (int i = 1; i < frames; i++) {
             PlatformBackend_Present();
         }
+    }
+#ifdef __SWITCH__
+    if (use_driver_vsync) { // its 60 Hz screen: the swap paces as before
         double floor_us = target_us - target_frame_time_us / 2;
         Uint64 floor_time =
             last_frame_time + (Uint64)(floor_us * (double)perf_frequency / 1e6);
@@ -690,15 +698,24 @@ static void WaitForNextFrame(int frames) {
             SDL_DelayPrecise(SDL_NS_PER_SECOND * (floor_time - current_time) /
                              perf_frequency);
         }
-    } else if (vsync_mode != PSYZ_VSYNC_LIMITLESS) {
+    } else
+#endif
+    if (vsync_mode != PSYZ_VSYNC_LIMITLESS) {
+        // Under driver VSync the deadlines follow the screen's own period
+        // (no beat against 59.94 Hz) and a frame may end a quarter period
+        // early, so a swap that waited for its blank never waits for the next.
         Uint64 current_time = SDL_GetPerformanceCounter();
-        Uint64 period = (Uint64)(target_us * (double)perf_frequency / 1e6);
+        double us = use_driver_vsync ? driver_frame_time_us * frames : target_us;
+        Uint64 period = (Uint64)(us * (double)perf_frequency / 1e6);
+        Uint64 slack = use_driver_vsync ? period / 4 : 0;
         frame_deadline += period;
         if (current_time > frame_deadline + period) {
             frame_deadline = current_time;
-        } else if (current_time < frame_deadline) {
+        } else if (current_time + slack < frame_deadline) {
             SDL_DelayPrecise(SDL_NS_PER_SECOND *
-                             (frame_deadline - current_time) / perf_frequency);
+                             (frame_deadline - slack - current_time) /
+                             perf_frequency);
+            gpu_stats_sleeps++;
         }
     }
 #endif
@@ -736,6 +753,27 @@ static void WaitForNextFrame(int frames) {
         }
     }
 #endif
+
+    // PSYZ_FPS_LOG=1: the game's frame rate about every 10 s
+    {
+        static int on = -1, calls, blanks;
+        static Uint64 t0;
+        if (on < 0) {
+            on = SDL_getenv("PSYZ_FPS_LOG") != NULL;
+            t0 = frame_end_time;
+        }
+        calls++;
+        if (on && (blanks += frames) >= 600) {
+            double sec = GetElapsedMicroseconds(t0, frame_end_time) / 1e6;
+            INFOF("%d frames, %d vblanks in %.2f s: %.2f vblanks/s (%s, %d "
+                  "timer waits)",
+                  calls, blanks, sec, blanks / sec,
+                  use_driver_vsync ? "driver VSync" : "frame limiter",
+                  gpu_stats_sleeps);
+            calls = blanks = gpu_stats_sleeps = 0;
+            t0 = frame_end_time;
+        }
+    }
 
     last_frame_time = frame_end_time;
 }
