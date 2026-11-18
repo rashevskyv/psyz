@@ -1447,7 +1447,7 @@ static void Draw_InitBuffer() {
 // primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
     const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
-    const HdDraw* hd = !keep && (hd_count || hd_dump_dir)
+    const HdDraw* hd = !keep && ((hd_on && hd_count) || hd_dump_dir)
                            ? Hd_MatchPrim(vertex_cur, nv)
                            : NULL;
     if (!hd && keep == keep_batch) {

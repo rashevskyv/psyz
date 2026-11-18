@@ -52,6 +52,7 @@ static HdDraw hd_draw;
 static const HdDraw* hd_cur; // the HD primitive of the next flush
 static int hd_recent;        // frames left in which HD forces AUTO resolution
 static bool hd_res_failed;
+static bool hd_on = true; // Psyz_HdTexEnable
 static unsigned hd_frame = 16;
 static size_t hd_bytes;
 static struct {
@@ -369,6 +370,8 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
     }
     return 0;
 }
+
+void Psyz_HdTexEnable(int on) { hd_on = on != 0; }
 
 static void Hd_LogMiss(int ri, u32 hash, u32 clut) {
     const HdRect* r = &hd_rects[ri];

@@ -357,6 +357,15 @@ int Psyz_HdTexAddDir(const char* dir);
 int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th);
 
 /**
+ * @brief Switch the HD lookup per primitive on or off (on at start)
+ *
+ * Off: no primitive looks for an HD file, so no hash and no miss log. The
+ * CPU copy of VRAM stays current, so the files match again when it is back
+ * on. The dump (Psyz_HdTexDump) still runs.
+ */
+void Psyz_HdTexEnable(int on);
+
+/**
  * @brief Write the sampled VRAM rects as PNG files named by their key
  *
  * @param dir output folder, NULL to stop
