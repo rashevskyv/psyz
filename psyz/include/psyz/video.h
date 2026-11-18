@@ -338,7 +338,9 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
  * Name: <text>__<x>_<y>_<w>x<h>_<bpp>_<hash8>[_c<clut8>].png, the rect in
  * VRAM halfwords, hash and clut FNV-1a 32 of the rect rows and CLUT words.
  * A primitive that samples inside the rect while it holds that content
- * draws the PNG. A key found in an earlier folder wins.
+ * draws the PNG. A key found in an earlier folder wins. Free text that ends
+ * in "_169" marks a file for a wide canvas only: there it wins over the
+ * plain file of the same key, elsewhere it is not used.
  *
  * @return number of files added
  */
@@ -361,6 +363,18 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th);
  * @return 0 on success
  */
 int Psyz_HdTexDump(const char* dir);
+
+/**
+ * @brief Keep the whole wide canvas of a framebuffer for a VRAM copy of it
+ *
+ * Call right after MoveImage copied the framebuffer at fb_x, fb_y to the
+ * 16-bit rect x, y, w, h. Until the next write into that rect, a 16-bit
+ * primitive that samples inside it draws the kept canvas instead, the
+ * framebuffer coordinates stretched over the whole canvas (sdl3_gl only).
+ *
+ * @return 1 when kept; 0 outside a wide view, nothing changes then
+ */
+int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h);
 
 #ifdef __cplusplus
 }

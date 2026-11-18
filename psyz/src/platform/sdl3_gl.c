@@ -130,7 +130,7 @@ static const char fragment_shader_body[] = {
     "uniform sampler2D texVram;\n"
     "in vec2 hdUV;\n"
     "uniform sampler2D texHd;\n" // the PNG of an HD primitive, unit 1
-    "uniform int hdOn;\n"
+    "uniform int hdOn;\n" // 1: HD primitive, 2: 16-bit texels from texHd
     "uniform vec4 hdMap;\n"   // HD rect origin and size, in page texels
     "uniform vec4 hdClamp;\n" // primitive UV box, in PNG coordinates
     "\n"
@@ -165,7 +165,7 @@ static const char fragment_shader_body[] = {
     "void main() {\n"
     // sampled before any texel-dependent branch: mipmaps need derivatives
     "    vec4 hd = vec4(0.0);\n"
-    "    if (hdOn != 0) {\n"
+    "    if (hdOn == 1) {\n"
     "        hd = texture(texHd, clamp((hdUV - hdMap.xy) / hdMap.zw,\n"
     "                                  hdClamp.xy, hdClamp.zw));\n"
     "    }\n"
@@ -174,7 +174,10 @@ static const char fragment_shader_body[] = {
     "        texColor = vec4(1, 1, 1, 2);\n"
     "    } else if (textureMode == 1u) {\n" // 16-bit bitmap
     "        texColor =\n"
-    "            texelFetch(texVram, pageBase + ivec2(resolveTexel()), 0);\n"
+    "            hdOn == 2 ? textureLod(texHd, (vec2(pageBase) + hdUV -\n"
+    "                                          hdMap.xy) / hdMap.zw, 0.0)\n"
+    "                      : texelFetch(texVram,\n"
+    "                                   pageBase + ivec2(resolveTexel()), 0);\n"
     "    } else {\n" // indexed
     "        ivec2 texel = ivec2(resolveTexel());\n"
     "        uint subPixel = uint(texel.x) & subPixelMask;\n"
@@ -188,7 +191,7 @@ static const char fragment_shader_body[] = {
     "    }\n"
     // HD: PNG alpha replaces the 0000 texel test, the stock texel gives STP;
     // premultiplied PNG colour, vertex colour 0x80 = 1.0, no 5-bit steps
-    "    if (hdOn != 0) {\n"
+    "    if (hdOn == 1) {\n"
     "        bool semi = vertexColor.a < 0.75 &&\n"
     "                    (texColor.a > 0.0 || texColor == vec4(0, 0, 0, 0));\n"
     "        vec3 rgb = min(hd.rgb * vertexColor.rgb * (127.5 / 128.0),\n"
@@ -760,6 +763,9 @@ static GLuint canvas_tex[FB_COUNT];
 static GLuint canvas_fbo[FB_COUNT];
 static unsigned canvas_res;  // internal resolution of canvas_tex, 0 for none
 static PsyzSize canvas_size; // native resolution of canvas_tex, in game pixels
+static GLuint keep_tex, keep_fbo; // Psyz_VideoKeepCanvas, hd_keep its rect
+static int keep_w, keep_h;
+static bool keep_batch; // the open batch samples the kept canvas
 
 static void CopyVramToCanvas(int fb_index, SDL_Rect vram) {
     const FbOrigin s = canvas_shift[fb_index];
@@ -907,6 +913,60 @@ static SDL_Rect PendingBatchRect(void) {
     return scissor_rect;
 }
 
+// A melt that copies a wide framebuffer to VRAM gets only its 256x240
+// middle. The copy of the whole canvas stands for that VRAM rect: a 16-bit
+// primitive inside the rect samples it, stretched from the framebuffer to
+// the canvas, until a write into the rect.
+int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h) {
+    hd_keep.on = false;
+    if (!sdl3_window) {
+        return 0;
+    }
+    Draw_FlushBuffer();
+    const VideoLayout l = ResolveVideoLayout();
+    const int fb = l.native ? FindFbByOrigin(fb_x, fb_y) : -1;
+    if (fb < 0 || !canvas_fbo[fb] || !IsCanvasLayoutCurrent(&l, fb) ||
+        (canvas_size.w <= fb_size.w && canvas_size.h <= fb_size.h)) {
+        return 0;
+    }
+    const int tw = canvas_size.w * (int)canvas_res;
+    const int th = canvas_size.h * (int)canvas_res;
+    if (keep_w != tw || keep_h != th) {
+        if (!keep_tex) {
+            glGenTextures(1, &keep_tex);
+            glGenFramebuffers(1, &keep_fbo);
+        }
+        glBindTexture(GL_TEXTURE_2D, keep_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        glBindFramebuffer(GL_FRAMEBUFFER, keep_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, keep_tex, 0);
+        const bool ok =
+            glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        RestoreDrawTarget();
+        keep_w = ok ? tw : 0;
+        keep_h = ok ? th : 0;
+        if (!ok) {
+            return 0;
+        }
+    }
+    Blit(canvas_fbo[fb], (SDL_Rect){0, 0, tw, th}, keep_fbo,
+         (SDL_Rect){0, 0, tw, th});
+    hd_keep.x = x;
+    hd_keep.y = y;
+    hd_keep.w = w;
+    hd_keep.h = h;
+    hd_keep.on = true;
+    INFOF("canvas %dx%d kept for %d,%d %dx%d", canvas_size.w, canvas_size.h,
+          x, y, w, h);
+    return 1;
+}
+
 // makes VRAM up to date for readers outside of the draw path
 static void SyncCanvasesForRead(void) {
     if (res_request.w != 0) {
@@ -1012,6 +1072,12 @@ static void PlatformBackend_Present(void) {
     // after the swap: the shown frame keeps its canvas, the next frame draws
     // a fresh one at the new resolution (no frame with black side bars)
     Hd_EndFrame();
+    if (!hd_keep.on && keep_tex) {
+        glDeleteFramebuffers(1, &keep_fbo);
+        glDeleteTextures(1, &keep_tex);
+        keep_fbo = keep_tex = 0;
+        keep_w = keep_h = 0;
+    }
     hd_frame++;
     ApplyPendingInternalRes();
     if (hd_recent > 0) {
@@ -1377,11 +1443,14 @@ static void Draw_InitBuffer() {
     glBindVertexArray(0);
 }
 
-// an HD primitive is a draw call of its own: draw order stays exact
+// an HD primitive is a draw call of its own: draw order stays exact;
+// primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
-    const HdDraw* hd =
-        hd_count || hd_dump_dir ? Hd_MatchPrim(vertex_cur, nv) : NULL;
-    if (!hd) {
+    const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
+    const HdDraw* hd = !keep && (hd_count || hd_dump_dir)
+                           ? Hd_MatchPrim(vertex_cur, nv)
+                           : NULL;
+    if (!hd && keep == keep_batch) {
         Draw_EnqueueBuffer(nv, ni);
         return;
     }
@@ -1397,6 +1466,10 @@ static void Draw_EnqueuePrim(int nv, int ni) {
         memcpy(index_cur, ti, sizeof(*ti) * ni);
     }
     Draw_EnqueueBuffer(nv, ni);
+    keep_batch = keep;
+    if (!hd) {
+        return;
+    }
     hd_cur = hd;
     Draw_FlushBuffer();
     hd_cur = NULL;
@@ -1418,6 +1491,9 @@ int Draw_PushPrim(u_long* packets, int max_len) {
                                          cur_tpage, PendingBatchRect())) {
         Draw_FlushBuffer();
         SyncDirtyCanvases(NULL);
+    }
+    if (keep_batch && isLine) { // lines skip Draw_EnqueuePrim
+        Draw_FlushBuffer();
     }
     // to ensure we always have space, we pretend we want to allocate a quad
     // Gouraud read-ahead can write a colour into a fifth vertex slot.
@@ -1959,6 +2035,7 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     }
 }
 void Draw_ResetBuffer(void) {
+    keep_batch = false;
     n_vertices = 0;
     n_indices = 0;
     vertex_cur = vertex_buf;
@@ -2007,8 +2084,16 @@ void Draw_FlushBuffer(void) {
         layout.native ? FindFbContaining(scissor_rect.x, scissor_rect.y) : -1;
     SDL_Rect canvas_rect = {0, 0, 0, 0};
     GLposi offset = draw_offset;
+    bool keep = false;
     if (fb_index >= 0 && PrepareCanvas(&layout, fb_index)) {
         canvas_rect = MapVramToCanvas(&layout, fb_index, scissor_rect, 1);
+        // the kept canvas: the framebuffer coordinates span the whole canvas
+        keep = keep_batch && keep_tex;
+        if (keep) {
+            canvas_rect = (SDL_Rect){0, 0, canvas_size.w, canvas_size.h};
+            offset.x -= fb_origins[fb_index].x + canvas_shift[fb_index].x;
+            offset.y -= fb_origins[fb_index].y + canvas_shift[fb_index].y;
+        }
         if (canvas_rect.w <= 0 || canvas_rect.h <= 0) {
             Draw_ResetBuffer();
             return;
@@ -2026,6 +2111,7 @@ void Draw_FlushBuffer(void) {
     }
     const PsyzSize target_size =
         fb_index >= 0 ? canvas_size : (PsyzSize){VRAM_W, VRAM_H};
+    const PsyzSize ndc_size = keep ? fb_size : target_size;
 
     glUseProgram(shader_program);
     glBindVertexArray(VAO);
@@ -2046,15 +2132,23 @@ void Draw_FlushBuffer(void) {
         const float render_scale = (float)internal_res;
         glViewport(0, 0, target_size.w * (GLsizei)internal_res,
                    target_size.h * (GLsizei)internal_res);
-        glUniform2f(uniform_half_pixel, 0.5f / (render_scale * grid_scale_x),
-                    0.5f / render_scale);
+        glUniform2f(uniform_half_pixel,
+                    keep ? 0.0f : 0.5f / (render_scale * grid_scale_x),
+                    keep ? 0.0f : 0.5f / render_scale);
         glUniform2f(uniform_draw_offset, (float)offset.x / grid_scale_x,
                     (float)offset.y);
-        glUniform2f(uniform_target_size, (float)target_size.w / grid_scale_x,
-                    (float)target_size.h);
+        glUniform2f(uniform_target_size, (float)ndc_size.w / grid_scale_x,
+                    (float)ndc_size.h);
     }
-    glUniform1i(uniform_hd_on, hd_cur != NULL);
-    if (hd_cur) {
+    glUniform1i(uniform_hd_on, keep ? 2 : hd_cur != NULL);
+    if (keep) {
+        const float map[4] = {(float)hd_keep.x, (float)hd_keep.y,
+                              (float)hd_keep.w, (float)hd_keep.h};
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, keep_tex);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform4fv(uniform_hd_map, 1, map);
+    } else if (hd_cur) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, hd_cur->tex);
         glActiveTexture(GL_TEXTURE0);
@@ -2092,7 +2186,8 @@ void Draw_FlushBuffer(void) {
         }
     }
     if (fb_index >= 0) {
-        InvalidateCanvas(&layout, fb_index, scissor_rect);
+        InvalidateCanvas(
+            &layout, fb_index, keep ? GetFbRect(fb_index) : scissor_rect);
         glUniform2f(
             uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
         glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);

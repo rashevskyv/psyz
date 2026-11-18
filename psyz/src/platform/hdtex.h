@@ -7,6 +7,8 @@
 // the rect rows, clut the FNV-1a of the 16 or 256 CLUT words (none: any).
 // The whole PNG maps to the whole rect. A primitive that samples inside an
 // indexed rect while the rect holds that content draws the PNG instead.
+// A free text that ends in "_169" marks a file for a wide (16:9) canvas: it
+// wins there over the plain file of the same key and is never used elsewhere.
 
 #include <dirent.h>
 #include <stdio.h>
@@ -27,7 +29,7 @@ typedef struct {
 typedef struct {
     int rect;
     u32 hash, clut;
-    bool has_clut, failed;
+    bool has_clut, failed, wide;
     char* path;
     GLuint tex;
     int tw, th;
@@ -57,6 +59,11 @@ static struct {
     u32 hash, clut;
 } hd_logged[HD_MAX_LOGGED];
 static int hd_logged_count;
+// a copy of a wide canvas that stands for this VRAM rect (Psyz_VideoKeepCanvas)
+static struct {
+    bool on;
+    int x, y, w, h;
+} hd_keep;
 
 static u32 Hd_Fnv(int x, int y, int w, int h) {
     u32 hash = 0x811C9DC5;
@@ -70,6 +77,10 @@ static u32 Hd_Fnv(int x, int y, int w, int h) {
 }
 
 static void Hd_Mark(int x, int y, int w, int h, bool poison) {
+    if (hd_keep.on && x < hd_keep.x + hd_keep.w && hd_keep.x < x + w &&
+        y < hd_keep.y + hd_keep.h && hd_keep.y < y + h) {
+        hd_keep.on = false;
+    }
     for (int i = 0; i < hd_rect_count; i++) {
         HdRect* r = &hd_rects[i];
         if (x < r->x + r->w && r->x < x + w && y < r->y + r->h &&
@@ -141,6 +152,7 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
     }
     memset(f, 0, sizeof(*f));
     memset(r, 0, sizeof(*r));
+    f->wide = key - 2 - name >= 4 && !SDL_strncasecmp(key - 6, "_169", 4);
     if (sscanf(key, "%d_%d_%dx%d_%d_%8x%n", &r->x, &r->y, &r->w, &r->h,
                &r->bpp, &f->hash, &n) != 6) {
         return false;
@@ -191,7 +203,8 @@ int Psyz_HdTexAddDir(const char* dir) {
         for (i = 0; i < hd_count; i++) {
             HdFile* o = &hd_files[i];
             if (o->rect == ri && o->hash == f.hash &&
-                o->has_clut == f.has_clut && o->clut == f.clut) {
+                o->has_clut == f.has_clut && o->clut == f.clut &&
+                o->wide == f.wide) {
                 break;
             }
         }
@@ -306,6 +319,36 @@ static bool Hd_Load(HdFile* f) {
     return true;
 }
 
+// the live layout, so a mode change picks the other file at the next lookup
+static bool Hd_Wide(void) {
+    const VideoLayout l = ResolveVideoLayout();
+    return l.native && l.canvas.w * 3 > l.canvas.h * 4;
+}
+
+// clut < 0: any; a "_169" file wins on a wide canvas, is skipped elsewhere
+static HdFile* Hd_Find(int ri, u32 hash, long long clut) {
+    HdFile* plain = NULL;
+    int wide = -1;
+    for (int i = 0; i < hd_count; i++) {
+        HdFile* o = &hd_files[i];
+        if (o->rect != ri || o->hash != hash || o->failed ||
+            (clut >= 0 && o->has_clut && o->clut != (u32)clut)) {
+            continue;
+        }
+        if (!o->wide) {
+            plain = plain ? plain : o;
+            continue;
+        }
+        if (wide < 0) {
+            wide = Hd_Wide();
+        }
+        if (wide) {
+            return o;
+        }
+    }
+    return plain;
+}
+
 int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
     for (int ri = 0; ri < hd_rect_count; ri++) {
         HdRect* r = &hd_rects[ri];
@@ -317,13 +360,11 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
             r->hash = Hd_Fnv(r->x, r->y, r->w, r->h);
             r->dirty = false;
         }
-        for (int i = 0; i < hd_count; i++) {
-            HdFile* f = &hd_files[i];
-            if (f->rect == ri && f->hash == r->hash && Hd_Load(f)) {
-                *tw = f->tw;
-                *th = f->th;
-                return 1;
-            }
+        HdFile* f = Hd_Find(ri, r->hash, -1);
+        if (f && Hd_Load(f)) {
+            *tw = f->tw;
+            *th = f->th;
+            return 1;
         }
     }
     return 0;
@@ -463,6 +504,26 @@ static void Hd_EndFrame(void) {
     hd_dump_count = 0;
 }
 
+// a 16-bit primitive that samples inside the kept rect
+static bool Hd_KeepMatch(const Vertex* v, int nv) {
+    const u16 t = v[0].t;
+    const int tpage = t & 0x1FF;
+    if ((t & TPAGE_NOTEXTURE) || ((tpage >> 7) & 3) < 2 ||
+        v[0].twin != TWIN_PACK(0xFF, 0xFF, 0, 0)) {
+        return false;
+    }
+    const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256;
+    int u0 = v[0].u, u1 = u0, v0 = v[0].v, v1 = v0;
+    for (int i = 1; i < nv; i++) {
+        u0 = MIN(u0, v[i].u);
+        u1 = MAX(u1, v[i].u);
+        v0 = MIN(v0, v[i].v);
+        v1 = MAX(v1, v[i].v);
+    }
+    return px + u0 >= hd_keep.x && px + u1 <= hd_keep.x + hd_keep.w &&
+           py + v0 >= hd_keep.y && py + v1 <= hd_keep.y + hd_keep.h;
+}
+
 // v: the vertices of one textured primitive, as Draw_PushPrim wrote them
 static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
     const u16 t = v[0].t;
@@ -514,14 +575,7 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             clut_hash = Hd_Fnv(cx, cy, MIN(bpp == 4 ? 16 : 256, VRAM_W - cx), 1);
             have_clut = true;
         }
-        HdFile* f = NULL;
-        for (int i = 0; i < hd_count && !f; i++) {
-            HdFile* o = &hd_files[i];
-            if (o->rect == ri && o->hash == r->hash &&
-                (!o->has_clut || o->clut == clut_hash) && !o->failed) {
-                f = o;
-            }
-        }
+        HdFile* f = Hd_Find(ri, r->hash, clut_hash);
         if (!f) {
             Hd_LogMiss(ri, r->hash, clut_hash);
             continue;
