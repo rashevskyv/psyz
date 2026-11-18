@@ -397,6 +397,20 @@ int Psyz_HdTexDump(const char* dir);
  */
 int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h);
 
+/**
+ * @brief Darken mode for semi-transparent untextured polygons
+ *
+ * While on, such a polygon multiplies what is under it by 1 - r / 255,
+ * with r the red value of its (Gouraud) vertex colour. Green, blue and the
+ * semi-transparency mode do nothing. A Gouraud quad so gives a smooth,
+ * hue-keeping shade, which no PS1 blend mode can. Call it from a GP0
+ * command handler (Psyz_GpuRegisterCommandHandler) to order it in an
+ * ordering table (sdl3_gl only).
+ *
+ * @return 1
+ */
+int Psyz_VideoSetDarken(int on);
+
 #ifdef __cplusplus
 }
 #endif

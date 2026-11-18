@@ -169,6 +169,11 @@ static const char fragment_shader_body[] = {
     "        hd = texture(texHd, clamp((hdUV - hdMap.xy) / hdMap.zw,\n"
     "                                  hdClamp.xy, hdClamp.zw));\n"
     "    }\n"
+    // Psyz_VideoSetDarken: the target times 1 - red, a smooth darkening
+    "    if (vertexColor.a < 0.25) {\n"
+    "        FragColor = vec4(0.0, 0.0, 0.0, vertexColor.r);\n"
+    "        return;\n"
+    "    }\n"
     "    vec4 texColor;\n"
     "    if (textureMode == 0u) {\n" // untextured
     "        texColor = vec4(1, 1, 1, 2);\n"
@@ -913,6 +918,14 @@ static SDL_Rect PendingBatchRect(void) {
     return scissor_rect;
 }
 
+// Psyz_VideoSetDarken: the vertex alpha below 0.25 tells the shader
+static bool darken;
+#define DARKEN_ALPHA 0x20
+int Psyz_VideoSetDarken(int on) {
+    darken = on != 0;
+    return 1;
+}
+
 // A melt that copies a wide framebuffer to VRAM gets only its 256x240
 // middle. The copy of the whole canvas stands for that VRAM rect: a 16-bit
 // primitive inside the rect samples it, stretched from the framebuffer to
@@ -1554,6 +1567,10 @@ int Draw_PushPrim(u_long* packets, int max_len) {
             if (!isGouraud || !isShadeTex) {
                 VRGBA(vertex_cur[1]) = VRGBA(vertex_cur[2]) =
                     VRGBA(vertex_cur[3]) = VRGBA(vertex_cur[0]);
+            }
+            if (darken && !isTextured && (code & SEMITRANSP)) {
+                vertex_cur[0].a = vertex_cur[1].a = vertex_cur[2].a =
+                    vertex_cur[3].a = DARKEN_ALPHA;
             }
 
             SET_TC_ALL(vertex_cur, tpage, clut);
