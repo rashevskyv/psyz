@@ -198,6 +198,18 @@ int Psyz_VideoSimulateDisplay(PsyzSize size);
 int Psyz_VideoSetScale(int scale);
 
 /**
+ * @brief Framebuffer rows that a fixed scale must show
+ *
+ * With Psyz_VideoSetScale, only the rows y0..y1-1 must fit at that scale. A
+ * canvas shorter than the framebuffer is then centred on these rows and the
+ * other rows may fall outside it. y0 == y1 (default): every row must fit.
+ * Only the SDL3 backends implement it.
+ *
+ * @return 0 on success, -1 if y1 < y0
+ */
+int Psyz_VideoSetKeepRows(int y0, int y1);
+
+/**
  * @brief Set a custom output resolution
  *
  * Psyz_VideoSetResolution(Psyz_VideoGetDisplaySize()) will effectively match

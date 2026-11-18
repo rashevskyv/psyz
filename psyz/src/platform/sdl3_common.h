@@ -321,6 +321,17 @@ int Psyz_VideoSetScale(int scale) {
     return 0;
 }
 
+static int keep_rows[2]; // Psyz_VideoSetKeepRows
+
+int Psyz_VideoSetKeepRows(int y0, int y1) {
+    if (y1 < y0) {
+        return -1;
+    }
+    keep_rows[0] = y0;
+    keep_rows[1] = y1;
+    return 0;
+}
+
 static VideoLayout ResolveVideoLayout(void) {
     VideoLayoutIn in = {0};
     VideoLayout layout;
@@ -333,6 +344,8 @@ static VideoLayout ResolveVideoLayout(void) {
     in.max_canvas.w = VRAM_W;
     in.max_canvas.h = VRAM_H;
     in.scale = video_scale;
+    in.keep_y0 = keep_rows[0];
+    in.keep_y1 = keep_rows[1];
     if (video_scale > 0) {
         // the canvas is a host texture, not VRAM: 960x540 must fit
         in.max_canvas.w = in.max_canvas.h = 2048;

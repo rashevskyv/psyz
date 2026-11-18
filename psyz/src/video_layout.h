@@ -33,6 +33,7 @@ typedef struct {
     PsyzSize max_canvas; // zero for VIDEO_LAYOUT_MAX_CANVAS
     int max_canvas_px;   // canvas area budget, zero for no limit
     int scale; // integer scale, zero for the largest one that fits the fb
+    int keep_y0, keep_y1; // fb rows a fixed scale must show, equal for all
 } VideoLayoutIn;
 
 typedef struct {
@@ -121,7 +122,13 @@ static inline void VideoLayout_Resolve(
         k = MAX(MIN(area.h / fb.h, (int)(area.w / shown)), 1);
         if (in->scale > 0) {
             // a fixed scale: the canvas is exactly request / scale, so no
-            // display pixel is cut; a fb too big for it gets a smaller one
+            // display pixel is cut; a fb too big for it gets a smaller one,
+            // unless only its keep rows must fit
+            if (in->keep_y1 > in->keep_y0) {
+                k = MAX(MIN(area.h / (in->keep_y1 - in->keep_y0),
+                            (int)(area.w / shown)),
+                        1);
+            }
             k = MIN(k, in->scale);
             c.w = (int)(area.w * fb.w / (k * shown)) & ~1;
             c.h = (area.h / k) & ~1;
@@ -135,6 +142,10 @@ static inline void VideoLayout_Resolve(
     }
     ox = in->anchor & PSYZ_ANCHOR_LEFT ? 0 : (c.w - fb.w) >> 1;
     oy = in->anchor & PSYZ_ANCHOR_TOP ? 0 : (c.h - fb.h) >> 1;
+    if (c.h < fb.h && in->keep_y1 > in->keep_y0) {
+        // a canvas shorter than the fb: centred on the keep rows
+        oy = ((c.h - (in->keep_y1 - in->keep_y0)) >> 1) - in->keep_y0;
+    }
     out->fb = fb;
     out->canvas = c;
     out->screen = Psyz_RectFromSize(-ox, -oy, c.w, c.h);

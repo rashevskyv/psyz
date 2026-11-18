@@ -141,6 +141,11 @@ ZTEST(video, fixed_scale_on_switch) {
     zexpect_rect_eq(Psyz_VideoGetDrawArea(), -192, -60, 448, 300); // 640x360
     Psyz_VideoSetScale(5); // 240 * 5 > 1080: the largest fit is 4
     zexpect_rect_eq(Psyz_VideoGetDrawArea(), -112, -15, 368, 255);
+    Psyz_VideoSetKeepRows(20, 227); // 207 * 5 <= 1080: 384x216 on rows 16..
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -64, 16, 320, 232);
+    Psyz_VideoSetScale(4); // the canvas holds the fb: centred as before
+    zexpect_rect_eq(Psyz_VideoGetDrawArea(), -112, -15, 368, 255);
+    Psyz_VideoSetKeepRows(0, 0);
     SetFramebuffer(512, 240, 0, 0); // 512 * 3 > 1280: 2 on handheld
     Psyz_VideoSetScale(3);
     Psyz_VideoSimulateDisplay(DISPLAY_SWITCH);
