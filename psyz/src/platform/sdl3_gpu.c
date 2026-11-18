@@ -1226,6 +1226,7 @@ static void QuitPlatform(void) {
 
 void ResetPlatform(void) {
     cur_tpage = 0;
+    cur_flip = 0;
     internal_res = 1;
     QuitPlatform();
 }
@@ -1757,14 +1758,7 @@ int Draw_PushPrim(u_long* packets, int max_len) {
         vertex_cur[3].x = (short)(x + w);
         vertex_cur[3].y = (short)(y + h);
         if (isTextured) {
-            vertex_cur[0].u = tu;
-            vertex_cur[0].v = tv;
-            vertex_cur[1].u = tu + w;
-            vertex_cur[1].v = tv;
-            vertex_cur[2].u = tu;
-            vertex_cur[2].v = tv + h;
-            vertex_cur[3].u = tu + w;
-            vertex_cur[3].v = tv + h;
+            SpriteUV(vertex_cur, tu, tv, w, h);
         }
         VRGBA(vertex_cur[1]) = VRGBA(vertex_cur[2]) = VRGBA(vertex_cur[3]) =
             VRGBA(vertex_cur[0]);

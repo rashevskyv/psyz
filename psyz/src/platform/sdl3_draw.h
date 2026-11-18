@@ -52,6 +52,7 @@ typedef struct {
 #define TRIANGLE 0x20
 
 static u_short cur_tpage = 0;
+static u_short cur_flip = 0; // GP0(E1h) bits 12, 13 as bits 0, 1
 static Vertex vertex_buf[MAX_VERTEX_COUNT];
 static unsigned short index_buf[MAX_INDEX_COUNT];
 static Vertex* vertex_cur;
@@ -163,12 +164,20 @@ void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
     if (p->tex_y_extra_vram) {
         DEBUGF("tex_y_extra_vram not implemented");
     }
-    if (p->tex_flip_x) {
-        DEBUGF("tex_flip_x not implemented");
-    }
-    if (p->tex_flip_y) {
-        DEBUGF("tex_flip_y not implemented");
-    }
+    cur_flip = p->tex_flip_x | p->tex_flip_y << 1;
+}
+
+// The UVs of a textured rectangle (v: its 4 corners, TL TR BL BR). The
+// rectangle flip of the later GPUs (GP0(E1h) bits 12, 13) reads the texture
+// backwards: pixel i shows texel u0 - i. A flipped corner sits on the far
+// texel edge, u0 + 1, so the sampling stays exact at every internal scale.
+static void SpriteUV(Vertex* v, int tu, int tv, int w, int h) {
+    int u0 = cur_flip & 1 ? tu + 1 : tu, u1 = cur_flip & 1 ? tu + 1 - w : tu + w;
+    int v0 = cur_flip & 2 ? tv + 1 : tv, v1 = cur_flip & 2 ? tv + 1 - h : tv + h;
+    v[0].u = v[2].u = u0;
+    v[1].u = v[3].u = u1;
+    v[0].v = v[1].v = v0;
+    v[2].v = v[3].v = v1;
 }
 void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
                            unsigned int off_x, unsigned int off_y) {
