@@ -29,6 +29,37 @@
 #include "sdl3_draw.h"
 #include "rgb24.h"
 #include "hdtex.h"
+
+// Psyz_HdTexEnable(2): each HD primitive of the frame is drawn again at
+// present, into the window at the output resolution, over the canvas (which
+// keeps its own resolution, so the PNG would lose its pixels there).
+// The game draws one framebuffer while the other is shown: an entry waits
+// for the present of its own framebuffer, then goes.
+#define HD_OVER_MAX 8
+static struct HdOver {
+    Vertex v[4];
+    unsigned short idx[6];
+    int ni, fb;
+    unsigned gen; // hd_over_gen when recorded
+    int x0, y0, x1, y1; // VRAM box
+    float offset[2], half[2], target[2];
+    HdDraw hd;
+    bool hidden;
+} hd_over[HD_OVER_MAX];
+static int hd_over_count, hd_over_hidden_logs;
+static unsigned hd_over_gen; // one step per present
+
+// drops the entries of framebuffer fb, or only those of an earlier frame
+static void Hd_OverDrop(int fb, bool old_only) {
+    int n = 0;
+    for (int i = 0; i < hd_over_count; i++) {
+        if (hd_over[i].fb != fb ||
+            (old_only && hd_over[i].gen == hd_over_gen)) {
+            hd_over[n++] = hd_over[i];
+        }
+    }
+    hd_over_count = n;
+}
 static bool display_rgb24;
 static GLuint rgb24_texture, rgb24_fbo;
 static bool rgb24_dirty = true;
@@ -50,6 +81,7 @@ static const char vertex_shader_body[] = {
     "layout(location = 3) in vec4 twin;\n"
     "uniform vec2 resolution;\n"
     "uniform vec2 drawOffset, halfPixel, targetSize;\n"
+    "uniform float flipY;\n" // -1: Hd_DrawOver into the window
     "out vec4 vertexColor;\n"
     "out vec2 rawUV;\n"
     "out vec2 hdUV;\n" // the unshifted UV, for the HD texture
@@ -73,7 +105,7 @@ static const char vertex_shader_body[] = {
     "1.0;\n"
     "    float y = ((pos.y + drawOffset.y + shift.y) / (targetSize.y / 2.0)) - "
     "1.0;\n"
-    "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
+    "    gl_Position = vec4(x, y * flipY, 0.0, 1.0);\n"
     // gouraud colors
     "    vertexColor = color;\n"
     // select the right texture coords based on the tpage
@@ -276,6 +308,7 @@ static GLint uniform_draw_offset = 0;
 static GLint uniform_half_pixel = 0;
 static GLint uniform_target_size = 0;
 static GLint uniform_hd_on = -1, uniform_hd_map = -1, uniform_hd_clamp = -1;
+static GLint uniform_flip_y = -1;
 static GLuint vram_texture;
 static GLuint vram_fbo = 0;
 static GLuint scratch_texture = 0;
@@ -483,6 +516,8 @@ bool InitPlatform(void) {
     uniform_hd_clamp = glGetUniformLocation(shader_program, "hdClamp");
     glUniform1i(glGetUniformLocation(shader_program, "texHd"), 1);
     glUniform1i(uniform_hd_on, 0);
+    uniform_flip_y = glGetUniformLocation(shader_program, "flipY");
+    glUniform1f(uniform_flip_y, 1.0f);
     {
         GLint max_size = 0;
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
@@ -1015,6 +1050,7 @@ static bool PrepareRgb24(void) {
     return true;
 }
 
+static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
@@ -1070,12 +1106,20 @@ static void PlatformBackend_Present(void) {
             glBlitFramebuffer(0, ch, cw, 0, p.x, win.h - p.y - p.h, p.x + p.w,
                               win.h - p.y, GL_COLOR_BUFFER_BIT,
                               present_linear ? GL_LINEAR : GL_NEAREST);
+            if (hd_over_count) {
+                Hd_DrawOver(fb_index, p, win.h);
+                Hd_OverDrop(fb_index, false);
+            }
         }
     } else if (disp_on) {
         glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
                           src.y * n, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
+    if (fb_index < 0) {
+        hd_over_count = 0;
+    }
+    hd_over_gen++;
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
@@ -1461,9 +1505,42 @@ static void Draw_InitBuffer() {
     glBindVertexArray(0);
 }
 
+// a later primitive over an hd_over box keeps the canvas pixels there for
+// that frame (draw order stays right)
+static void Hd_OverHide(const Vertex* v, int nv) {
+    int x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+    for (int i = 1; i < nv; i++) {
+        x0 = MIN(x0, v[i].x);
+        x1 = MAX(x1, v[i].x);
+        y0 = MIN(y0, v[i].y);
+        y1 = MAX(y1, v[i].y);
+    }
+    x0 += draw_offset.x;
+    x1 += draw_offset.x;
+    y0 += draw_offset.y;
+    y1 += draw_offset.y;
+    for (int i = 0; i < hd_over_count; i++) {
+        if (!hd_over[i].hidden && hd_over[i].gen == hd_over_gen &&
+            x0 < hd_over[i].x1 && hd_over[i].x0 < x1 &&
+            y0 < hd_over[i].y1 && hd_over[i].y0 < y1) {
+            hd_over[i].hidden = true;
+            if (hd_over_hidden_logs < 8) {
+                hd_over_hidden_logs++;
+                INFOF("HD over %d,%d-%d,%d hidden by a primitive at "
+                      "%d,%d-%d,%d",
+                      hd_over[i].x0, hd_over[i].y0, hd_over[i].x1,
+                      hd_over[i].y1, x0, y0, x1, y1);
+            }
+        }
+    }
+}
+
 // an HD primitive is a draw call of its own: draw order stays exact;
 // primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
+    if (hd_over_count) {
+        Hd_OverHide(vertex_cur, nv);
+    }
     const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
     const HdDraw* hd = !keep && ((hd_on && hd_count) || hd_dump_dir)
                            ? Hd_MatchPrim(vertex_cur, nv)
@@ -2154,6 +2231,40 @@ void Draw_FlushBuffer(void) {
                     (float)offset.y);
         glUniform2f(uniform_target_size, (float)ndc_size.w / grid_scale_x,
                     (float)ndc_size.h);
+        if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
+            n_vertices <= 4 && n_indices <= 6) {
+            Hd_OverDrop(fb_index, true);
+        }
+        if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
+            n_vertices <= 4 && n_indices <= 6 &&
+            hd_over_count < HD_OVER_MAX) {
+            struct HdOver* o = &hd_over[hd_over_count++];
+            memcpy(o->v, vertex_buf, sizeof(*vertex_buf) * n_vertices);
+            memcpy(o->idx, index_buf, sizeof(*index_buf) * n_indices);
+            o->ni = n_indices;
+            o->fb = fb_index;
+            o->gen = hd_over_gen;
+            o->x0 = o->x1 = vertex_buf[0].x;
+            o->y0 = o->y1 = vertex_buf[0].y;
+            for (int i = 1; i < n_vertices; i++) {
+                o->x0 = MIN(o->x0, vertex_buf[i].x);
+                o->x1 = MAX(o->x1, vertex_buf[i].x);
+                o->y0 = MIN(o->y0, vertex_buf[i].y);
+                o->y1 = MAX(o->y1, vertex_buf[i].y);
+            }
+            o->x0 += draw_offset.x;
+            o->x1 += draw_offset.x;
+            o->y0 += draw_offset.y;
+            o->y1 += draw_offset.y;
+            o->offset[0] = (float)offset.x / grid_scale_x;
+            o->offset[1] = (float)offset.y;
+            o->half[0] = 0.5f / (render_scale * grid_scale_x);
+            o->half[1] = 0.5f / render_scale;
+            o->target[0] = (float)ndc_size.w / grid_scale_x;
+            o->target[1] = (float)ndc_size.h;
+            o->hd = *hd_cur;
+            o->hidden = false;
+        }
     }
     glUniform1i(uniform_hd_on, keep ? 2 : hd_cur != NULL);
     if (keep) {
@@ -2218,4 +2329,44 @@ void Draw_FlushBuffer(void) {
         }
     }
     Draw_ResetBuffer();
+}
+
+// the hd_over primitives of the presented framebuffer, into the window
+// rect p of the canvas (window 0 is at the bottom: y flips)
+static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
+    if (VBO == -1) {
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(p.x, win_h - p.y - p.h, p.w, p.h);
+    glUseProgram(shader_program);
+    glBindVertexArray(VAO);
+    glBindBuffer(GL_ARRAY_BUFFER, VBO);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, vram_texture);
+    glUniform1f(uniform_flip_y, -1.0f);
+    glUniform1i(uniform_hd_on, 1);
+    SetBlendMode(BLEND_ADD);
+    for (int i = 0; i < hd_over_count; i++) {
+        const struct HdOver* o = &hd_over[i];
+        if (o->hidden || o->fb != fb) {
+            continue;
+        }
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(o->v), o->v);
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(o->idx), o->idx);
+        glUniform2f(uniform_draw_offset, o->offset[0], o->offset[1]);
+        glUniform2f(uniform_half_pixel, o->half[0], o->half[1]);
+        glUniform2f(uniform_target_size, o->target[0], o->target[1]);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, o->hd.tex);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform4fv(uniform_hd_map, 1, o->hd.map);
+        glUniform4fv(uniform_hd_clamp, 1, o->hd.clamp);
+        DrawIndices(0, o->ni);
+    }
+    glUniform1f(uniform_flip_y, 1.0f);
+    glUniform1i(uniform_hd_on, 0);
+    glUniform2f(uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
+    glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
 }
