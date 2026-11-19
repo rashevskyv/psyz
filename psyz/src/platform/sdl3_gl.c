@@ -1068,7 +1068,8 @@ static void PlatformBackend_Present(void) {
             const int ch = layout.canvas.h * (int)canvas_res;
             glBindFramebuffer(GL_READ_FRAMEBUFFER, canvas_fbo[fb_index]);
             glBlitFramebuffer(0, ch, cw, 0, p.x, win.h - p.y - p.h, p.x + p.w,
-                              win.h - p.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                              win.h - p.y, GL_COLOR_BUFFER_BIT,
+                              present_linear ? GL_LINEAR : GL_NEAREST);
         }
     } else if (disp_on) {
         glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
@@ -1290,6 +1291,9 @@ static void ApplyDisplayPendingChanges() {
         BindDrawFbo();
     }
     if (!is_window_visible) {
+#ifndef PLATFORM_IOS
+        ApplyPendingFullscreen();
+#endif
         SDL_ShowWindow(sdl3_window);
         is_window_visible = true;
 #ifdef __APPLE__

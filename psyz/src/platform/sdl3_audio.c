@@ -71,7 +71,16 @@ int Psyz_AudioInit(void) {
     }
 
     is_audio_init = true;
-    DEBUGF("audio initialized");
+    {
+        SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(sdl_stream);
+        SDL_AudioSpec out = {0};
+        int frames = 0;
+        const char* name = SDL_GetAudioDeviceName(dev);
+        SDL_GetAudioDeviceFormat(dev, &out, &frames);
+        INFOF("audio: driver %s, device '%s', %d Hz %d ch, %d frames",
+              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+              name ? name : "?", out.freq, out.channels, frames);
+    }
     return 0;
 }
 

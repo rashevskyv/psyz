@@ -65,7 +65,9 @@ static bool app_event_watch_installed = false;
 static bool debug_show_vram = false;
 #ifndef PLATFORM_IOS
 static bool is_fullscreen = false;
+static int pending_fullscreen = -1; // Psyz_VideoSetFullscreen before the show
 #endif
+static bool present_linear = false; // Psyz_VideoSetLinearPresent
 
 #ifdef __SWITCH__
 // The window is the whole screen: 1280x720 handheld, 1920x1080 docked.
@@ -206,6 +208,8 @@ int Psyz_VideoSetAspectMode(PsyzAspectMode mode) {
 }
 
 PsyzAspectMode Psyz_VideoGetAspectMode(void) { return aspect_mode; }
+
+void Psyz_VideoSetLinearPresent(int on) { present_linear = on != 0; }
 
 static Uint32 last_vsync_us = 0; // time of the last blocking Psyz_VideoVSync
 
@@ -1267,7 +1271,9 @@ void Psyz_PadsPoll(void) {
 }
 
 #ifndef PLATFORM_IOS
-// Prefers exclusive fullscreen mode, fallback on borderless fullscreen
+// Borderless desktop fullscreen: no mode change, so alt-tab and the
+// desktop's refresh rate stay as they are. A hidden window takes the flag
+// when it is shown, so no sync then.
 static void SetFullScreen(bool isFullscreen) {
     if (!sdl3_window) {
         return;
@@ -1277,37 +1283,53 @@ static void SetFullScreen(bool isFullscreen) {
     }
     is_fullscreen = isFullscreen;
     if (is_fullscreen) {
-        SDL_DisplayID display_id = SDL_GetDisplayForWindow(sdl3_window);
-        if (!display_id) {
-            display_id = SDL_GetPrimaryDisplay();
-        }
-        SDL_DisplayMode* mode = NULL;
-        SDL_DisplayMode closest;
-        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display_id);
-        if (desktop) {
-            if (SDL_GetClosestFullscreenDisplayMode(
-                    display_id, desktop->w, desktop->h, desktop->refresh_rate,
-                    false, &closest)) {
-                mode = &closest;
-            }
-        }
-        SDL_SetWindowFullscreenMode(sdl3_window, mode);
+        SDL_SetWindowFullscreenMode(sdl3_window, NULL);
         if (!SDL_SetWindowFullscreen(sdl3_window, true)) {
             WARNF("failed to enter fullscreen: %s", SDL_GetError());
             is_fullscreen = false;
             return;
         }
-        INFOF(
-            "entered %s fullscreen", mode ? "exclusive" : "borderless desktop");
+        INFOF("entered borderless desktop fullscreen");
     } else {
         SDL_SetWindowFullscreen(sdl3_window, false);
         INFOF("returned to windowed mode");
+    }
+    if (!is_window_visible) {
+        return;
     }
     SDL_SyncWindow(sdl3_window);
     SDL_GetWindowSizeInPixels(
         sdl3_window, &wnd_size_in_pixels.w, &wnd_size_in_pixels.h);
 }
+
+// the Psyz_VideoSetFullscreen value from before the window was shown
+static void ApplyPendingFullscreen(void) {
+    if (pending_fullscreen >= 0) {
+        SetFullScreen(pending_fullscreen != 0);
+        pending_fullscreen = -1;
+    }
+}
 #endif
+
+void Psyz_VideoSetFullscreen(int on) {
+#ifndef PLATFORM_IOS
+    if (!sdl3_window || !is_window_visible) {
+        pending_fullscreen = on != 0;
+        return;
+    }
+    SetFullScreen(on != 0);
+#else
+    (void)on;
+#endif
+}
+
+int Psyz_VideoGetFullscreen(void) {
+#ifndef PLATFORM_IOS
+    return pending_fullscreen >= 0 ? pending_fullscreen : is_fullscreen;
+#else
+    return 0;
+#endif
+}
 
 static void PollEvents(void) {
     SDL_Event event;
@@ -1345,14 +1367,27 @@ static void PollEvents(void) {
 #endif
             break;
 #ifndef PLATFORM_IOS
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: // the system may change it
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            is_fullscreen = event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+            break;
         case SDL_EVENT_KEY_DOWN:
-            if (event.key.scancode == SDL_SCANCODE_ESCAPE) {
-                SDL_SetAtomicInt(&quit_requested, 1);
+            // Esc in fullscreen leaves it; Esc in a window quits. A held
+            // key repeats: only the press counts, or it quits right after.
+            if (event.key.scancode == SDL_SCANCODE_ESCAPE &&
+                !event.key.repeat) {
+                if (is_fullscreen) {
+                    SetFullScreen(false);
+                } else {
+                    SDL_SetAtomicInt(&quit_requested, 1);
+                }
             }
             if (event.key.scancode == SDL_SCANCODE_F6) {
                 debug_show_vram ^= 1;
             }
-            if (event.key.scancode == SDL_SCANCODE_F4 && !event.key.repeat) {
+            if ((event.key.scancode == SDL_SCANCODE_F4 ||
+                 event.key.scancode == SDL_SCANCODE_F11) &&
+                !event.key.repeat) {
                 SetFullScreen(!is_fullscreen);
             }
             break;

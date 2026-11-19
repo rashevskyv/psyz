@@ -677,7 +677,9 @@ static void Blit(SDL_GPUTexture* src, SDL_Rect s, SDL_GPUTexture* dst,
                         .h = (Uint32)d.h},
         .load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .clear_color = {0.0f, 0.0f, 0.0f, 1.0f},
-        .filter = SDL_GPU_FILTER_NEAREST,
+        // the present to the swapchain is the only clearing blit
+        .filter = clear && present_linear ? SDL_GPU_FILTER_LINEAR
+                                          : SDL_GPU_FILTER_NEAREST,
     };
     SDL_BlitGPUTexture(cmd, &blit);
 }
@@ -1394,6 +1396,9 @@ static void ApplyDisplayPendingChanges() {
         cur_display_size = display_size;
     }
     if (!is_window_visible) {
+#ifndef PLATFORM_IOS
+        ApplyPendingFullscreen();
+#endif
         SDL_ShowWindow(sdl3_window);
         is_window_visible = true;
 #ifdef PLATFORM_IOS

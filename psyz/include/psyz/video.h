@@ -163,6 +163,33 @@ PsyzAspectMode Psyz_VideoGetAspectMode(void);
 int Psyz_VideoSetAspectMode(PsyzAspectMode mode);
 
 /**
+ * @brief Filter the present of the canvas linearly instead of nearest
+ *
+ * For a canvas that is scaled to a size it does not divide, such as a 512
+ * wide frame shown at 4:3: the uneven columns of nearest look broken.
+ *
+ * @param on non-zero for linear, zero for nearest (the default)
+ */
+void Psyz_VideoSetLinearPresent(int on);
+
+/**
+ * @brief Enter or leave borderless desktop fullscreen
+ *
+ * Before the window is shown the value waits and is applied on the show.
+ * F4 and F11 toggle it; Esc leaves it. Does nothing on iOS.
+ *
+ * @param on non-zero for fullscreen
+ */
+void Psyz_VideoSetFullscreen(int on);
+
+/**
+ * @brief Get the fullscreen state (a waiting value counts)
+ *
+ * @return non-zero in fullscreen
+ */
+int Psyz_VideoGetFullscreen(void);
+
+/**
  * @brief Physical display size in pixels
  *
  * - PC: either the window size, or the value set in Psyz_VideoSimulateDisplay

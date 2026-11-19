@@ -613,11 +613,17 @@ static int xa_read_and_decode_sector(void) {
             xa.decoded_pos = 0;
             return 1;
         }
+        if (!xa.stream_ended) {
+            INFOF("XA: PCM clip ended, silence until the next play");
+        }
         xa.stream_ended = 1; // clip end: silence, as at the end of XA
     }
     while (!xa.stream_ended) {
         const size_t n = fread(sector, 1, SECTOR_SIZE, track_file);
         if (n != SECTOR_SIZE) {
+            INFOF("XA: %s at sector %d, playback stops",
+                  feof(track_file) ? "end of file" : "short read",
+                  xa.cur_abs_sector);
             return 0; // EOF or short read
         }
         xa.cur_abs_sector++;
@@ -629,6 +635,10 @@ static int xa_read_and_decode_sector(void) {
             // data sector or filtered out, skip from XA stream
             if (++gap >= XA_MAX_SECTOR_GAP) {
                 xa.stream_ended = 1;
+                INFOF("XA: no sector of file %d channel %d in %d sectors "
+                      "(last %d/%d, submode %02X) at sector %d, silence",
+                      xa.filter_file, xa.filter_channel, gap, file, channel,
+                      submode, xa.cur_abs_sector);
             }
             continue;
         }
