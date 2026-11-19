@@ -511,6 +511,8 @@ static struct {
     unsigned int phase; // 16.16 fractional position into the input stream
     int cur_abs_sector; // absolute last sector used, for CdlGetlocL
     int stream_ended;   // filtered file/channel ran out, emit silence
+    int decoded_sectors; // sectors decoded since the play, for one log line
+    int peak;            // largest sample in those sectors
 } xa;
 
 static void xa_reset_stream(void) {
@@ -522,6 +524,8 @@ static void xa_reset_stream(void) {
     memset(xa.rh_r, 0, sizeof(xa.rh_r));
     xa.phase = 0;
     xa.stream_ended = 0;
+    xa.decoded_sectors = 0;
+    xa.peak = 0;
 }
 
 static int xa_sector_matches(unsigned char file, unsigned char channel) {
@@ -654,6 +658,18 @@ static int xa_read_and_decode_sector(void) {
             xa.decoded_count = xa_decode_user_stereo_4bit(user);
         } else {
             xa.decoded_count = xa_decode_user_mono_4bit(user);
+        }
+        if (xa.decoded_sectors < 32) {
+            // proof that a play gives sound: one line per play
+            for (int i = 0; i < xa.decoded_count * 2; i++) {
+                int v = abs(xa.decoded[i]);
+                xa.peak = v > xa.peak ? v : xa.peak;
+            }
+            if (++xa.decoded_sectors == 32) {
+                INFOF("XA: file %d channel %d: 32 sectors decoded at sector "
+                      "%d, peak %d",
+                      file, channel, xa.cur_abs_sector, xa.peak);
+            }
         }
         xa.decoded_pos = 0;
         return 1;
