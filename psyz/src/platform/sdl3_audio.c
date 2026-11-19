@@ -9,6 +9,14 @@
 
 static SDL_AudioStream* sdl_stream;
 static SDL_Mutex* mutex;
+static Uint64 cb_slowest_ns; // the longest callback, the lock wait included
+
+// the longest audio callback since the last call, in microseconds
+unsigned Psyz_AudioSlowestCallbackUs(void) {
+    unsigned us = (unsigned)(cb_slowest_ns / 1000);
+    cb_slowest_ns = 0;
+    return us;
+}
 
 // Audio callback: SDL pulls audio from the SPU via this callback.
 // The audio driver synchronizes the SPU based on the pulled samples.
@@ -21,6 +29,7 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
 
     int num_frames = additional_amount / (N_CHANNELS * SAMPLE_SIZE);
     short buf[4096] = {0};
+    Uint64 t0 = SDL_GetTicksNS();
     SDL_LockMutex(mutex);
     while (num_frames > 0) {
         int batch = num_frames;
@@ -30,6 +39,8 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
         SDL_PutAudioStreamData(stream, buf, batch * N_CHANNELS * SAMPLE_SIZE);
         num_frames -= batch;
     }
+    t0 = SDL_GetTicksNS() - t0;
+    cb_slowest_ns = t0 > cb_slowest_ns ? t0 : cb_slowest_ns;
     SDL_UnlockMutex(mutex);
 }
 

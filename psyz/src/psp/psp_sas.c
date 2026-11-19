@@ -70,6 +70,9 @@ static int rev_wet;
 
 u8* Psyz_SpuGetRam(void) { return ram_storage; }
 
+unsigned Psyz_SpuTicks(void) { return spu.ticks; }
+unsigned Psyz_AudioSlowestCallbackUs(void) { return 0; } // not measured
+
 static void mirror_clear(void) {
     memset16_vfpu(sas_ram_storage, 0, PSYZ_SPU_RAM_SIZE);
     memset(end_blocks, 0, sizeof(end_blocks));

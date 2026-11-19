@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <kernel.h>
 #include "../internal.h"
+#include "os.h"
 #include "../../decomp/src/libspu/libspu_private.h"
 
 #define SECTOR_SIZE 2352
@@ -369,6 +370,8 @@ void Psyz_CdShellOpen(int is_open) {
 }
 
 static void close_track_file(void);
+static FILE* track_file;
+static const TrackEntry* track_file_track;
 
 int Psyz_CdSetDiskPath(const char* diskPath) {
     close_track_file();
@@ -384,6 +387,15 @@ int Psyz_CdSetDiskPath(const char* diskPath) {
     }
     is_disk_loaded = 1;
     DEBUGF("Disk path set: %s", diskPath);
+    // open the first track now: the first music start only seeks (the first
+    // open of a big image can take long, a virus scan on Windows)
+    if (g_track_count > 0 && g_tracks[0].is_valid) {
+        track_file = fopen(g_tracks[0].file_path, "rb");
+        if (track_file) {
+            setvbuf(track_file, NULL, _IOFBF, 64 * 1024);
+            track_file_track = &g_tracks[0];
+        }
+    }
     return 0;
 }
 
@@ -431,11 +443,105 @@ long Psyz_CdSetPcmOverride(const char* path) {
     }
     return size;
 }
+
+// Music from a decoded file, see Psyz_CdSetMusic. All fields under the
+// audio lock: the caller's decoder grows *ready under it too.
+typedef struct {
+    const short* pcm;
+    const size_t* ready;
+    size_t frames, pos, loop_a, loop_b, xfade;
+} CdMusic;
+static CdMusic music, music_next; // playing (pcm NULL: XA), armed
+static int music_keep;            // next read keeps the playing music
+unsigned Psyz_SpuTicks(void);  // output frames mixed: the audio clock
+static unsigned cd_read_at;    // Psyz_SpuTicks at the last XA read
+static int cd_first_logged;    // the first sound after that read
+static uint32_t cd_read_us;     // Psyz_OsNowUs at that read (wall clock)
+static int cd_slow_logged;      // the slowest callback 2 s after it
+unsigned Psyz_AudioSlowestCallbackUs(void);
+static int is_muted;
+
+void Psyz_CdSetMusic(const short* pcm, const size_t* ready, size_t frames,
+                     size_t pos, size_t loop_a, size_t loop_b, size_t xfade) {
+    Psyz_AudioLock();
+    music_keep = 0;
+    music_next.pcm = pcm;
+    music_next.ready = ready;
+    music_next.frames = frames;
+    music_next.pos = pos;
+    music_next.loop_a = loop_a;
+    music_next.loop_b = loop_b;
+    // the jump target minus the fade must be decoded and inside the file
+    music_next.xfade = loop_b <= loop_a          ? 0
+                       : xfade < loop_b - loop_a ? xfade
+                                                 : loop_b - loop_a;
+    Psyz_AudioUnlock();
+}
+
+void Psyz_CdKeepMusic(void) {
+    Psyz_AudioLock();
+    music_keep = music.pcm != NULL;
+    music_next.pcm = NULL;
+    Psyz_AudioUnlock();
+}
+
+long Psyz_CdMusicPos(const short* pcm) {
+    long pos;
+    Psyz_AudioLock();
+    pos = pcm && music.pcm == pcm ? (long)music.pos : -1;
+    Psyz_AudioUnlock();
+    return pos;
+}
+
+int Psyz_CdMusicUses(const short* pcm) {
+    int uses;
+    Psyz_AudioLock();
+    uses = pcm && (music.pcm == pcm || music_next.pcm == pcm);
+    Psyz_AudioUnlock();
+    return uses;
+}
+
+// under the audio lock: s16 stereo at the output rate, no resampling. A loop
+// jumps from loop_b to loop_a: the last xfade frames before loop_b fade into
+// the xfade frames before loop_a (the same music, so the phase holds), or
+// into the first frames of loop_a when it has fewer frames before it.
+static size_t music_pull(short* buf, size_t max_frames) {
+    CdMusic* m = &music;
+    const int loop = m->loop_b > m->loop_a;
+    const size_t end = loop ? m->loop_b : m->frames;
+    const size_t xf = m->xfade;
+    const size_t q0 = m->loop_a >= xf ? m->loop_a - xf : m->loop_a;
+    size_t n;
+    for (n = 0; n < max_frames; n++) {
+        size_t p = m->pos;
+        int l = 0, r = 0;
+        if (p >= end || p >= *m->ready) {
+            // end of a one-shot, or the decoder is behind: silence
+            buf[n * 2] = buf[n * 2 + 1] = 0;
+            continue;
+        }
+        l = m->pcm[p * 2];
+        r = m->pcm[p * 2 + 1];
+        if (loop && xf && p >= end - xf) {
+            const int k = (int)(p - (end - xf)), w = (int)xf;
+            const size_t q = q0 + k;
+            if (q < *m->ready) {
+                l = (l * (w - k) + m->pcm[q * 2] * k) / w;
+                r = (r * (w - k) + m->pcm[q * 2 + 1] * k) / w;
+            }
+        }
+        buf[n * 2] = is_muted ? 0 : (short)l;
+        buf[n * 2 + 1] = is_muted ? 0 : (short)r;
+        m->pos = loop && p + 1 == end ? q0 + xf : p + 1;
+    }
+    return n;
+}
+
 static s16 cd_buf[CD_BUF_FRAMES * N_CHANNELS];
 static size_t cd_buf_pos = 0;   // current read position (in frames)
 static size_t cd_buf_count = 0; // number of valid frames in buffer
 static int is_playing = 0; // pause or unpause seeking through the CD stream
-static int is_muted = 0;   // return empty samples while CD keeps streaming
+static int is_muted = 0; // return empty samples while CD keeps streaming
 
 static void cd_data_end(void) {
     if (CD_cbready) {
@@ -724,6 +830,10 @@ static size_t xa_pull_samples(short* buf, size_t max_frames) {
     size_t written = 0;
     int hit_eof = 0;
     Psyz_AudioLock();
+    if (is_playing && xa.active && music.pcm) {
+        written = music_pull(buf, max_frames);
+        goto end;
+    }
     if (!is_playing || !track_file || !xa.active) {
         goto end;
     }
@@ -782,6 +892,28 @@ size_t Psyz_CdPullSamples(short* out, size_t num_frames) {
     } else {
         read_frames = 0;
     }
+    // start latency: one line per read, at its first sound (output frames
+    // mixed since the read; the SPU plays this chunk next)
+    Psyz_AudioLock();
+    for (size_t i = 0; !cd_first_logged && i < read_frames; i++) {
+        if (out[i * 2] || out[i * 2 + 1]) {
+            cd_first_logged = 1;
+            INFOF("CD: first sound %.1f ms of audio and %.1f ms of wall clock "
+                  "after the read, %d silent frames before it (%s), audio "
+                  "frame %u, wall %.1f ms",
+                  (Psyz_SpuTicks() - cd_read_at) * 1000.0 / 44100.0,
+                  (Psyz_OsNowUs() - cd_read_us) / 1000.0, (int)i,
+                  music.pcm ? "music file" : "XA", Psyz_SpuTicks() + (int)i,
+                  Psyz_OsNowUs() / 1000.0);
+        }
+    }
+    if (!cd_slow_logged && Psyz_SpuTicks() - cd_read_at >= 2 * 44100) {
+        // a stall of the audio thread (lock wait, disk) ticks the sound
+        cd_slow_logged = 1;
+        INFOF("CD: slowest audio callback in the 2 s after the read: %.1f ms",
+              Psyz_AudioSlowestCallbackUs() / 1000.0);
+    }
+    Psyz_AudioUnlock();
     if (!enable_passthrough) {
         for (size_t i = 0; i < read_frames; i++) {
             int l = out[i * 2 + 0];
@@ -820,27 +952,39 @@ static int open_track_at_cd_pos(void) {
         WARNF("no track found for sector %d", sector);
         return -1;
     }
+    int sector_offset = sector - track->abs_sector + track->start_sector;
+    long byte_offset = (long)sector_offset * SECTOR_SIZE;
     Psyz_AudioLock();
-    close_track_file();
+    if (track_file && track_file_track == track && !track_is_pcm) {
+        // the same image (XA_STR1 holds all the music): seek only. A new
+        // open costs a virus scan of the 426 MB file on Windows.
+        int ok = fseek(track_file, byte_offset, SEEK_SET) == 0;
+        Psyz_AudioUnlock();
+        if (ok) {
+            return 0;
+        }
+        ERRORF("failed to seek to sector %d in %s", sector, track->file_path);
+        return -1;
+    }
+    Psyz_AudioUnlock();
+    // open and seek outside the audio lock: the audio callback does not wait
+    // for the file system
     FILE* file = fopen(track->file_path, "rb");
     if (!file) {
         ERRORF("failed to open audio file: %s", track->file_path);
-        Psyz_AudioUnlock();
         return -1;
     }
     // sectors are read inside the audio callback: big reads, fewer SD stalls
     setvbuf(file, NULL, _IOFBF, 64 * 1024);
-    int sector_offset = sector - track->abs_sector;
-    sector_offset += track->start_sector;
-    long byte_offset = (long)sector_offset * SECTOR_SIZE;
     if (fseek(file, byte_offset, SEEK_SET) != 0) {
         ERRORF("failed to seek to sector %d in %s", sector, track->file_path);
         fclose(file);
-        Psyz_AudioUnlock();
         return -1;
     }
     INFOF("opened track %s at sector %d (offset %d)", track->file_path, sector,
           sector_offset);
+    Psyz_AudioLock();
+    close_track_file();
     track_file = file;
     track_file_track = track;
     Psyz_AudioUnlock();
@@ -912,10 +1056,39 @@ static void psyz_xa_read(void) {
     }
     data_read_active = 0;
     data_sector_valid = 0;
+    Psyz_AudioLock();
+    if (music_keep || music_next.pcm) {
+        // a music file: the loop and resume reads of the game keep it
+        // (music_keep), a new track starts at its armed position
+        if (!music_keep) {
+            if (track_is_pcm) {
+                close_track_file(); // a voice clip; the image stays open
+            }
+            music = music_next;
+            xa_reset_stream();
+            cd_read_at = Psyz_SpuTicks();
+            cd_read_us = Psyz_OsNowUs();
+            cd_first_logged = cd_slow_logged = 0;
+            Psyz_AudioSlowestCallbackUs();
+        }
+        music_keep = 0;
+        music_next.pcm = NULL;
+        xa.cur_abs_sector = CdPosToInt(&CD_pos) - 1;
+        xa.active = 1;
+        is_playing = 1;
+        Psyz_AudioUnlock();
+        return;
+    }
+    music.pcm = NULL; // XA or a voice clip: the file is no longer read
+    Psyz_AudioUnlock();
     if (!pcm_override && open_track_at_cd_pos()) {
         return;
     }
     Psyz_AudioLock();
+    cd_read_at = Psyz_SpuTicks();
+    cd_read_us = Psyz_OsNowUs();
+    cd_first_logged = cd_slow_logged = 0;
+    Psyz_AudioSlowestCallbackUs();
     if (pcm_override) {
         // one lock: the audio callback never reads the clip before the reset
         close_track_file();
@@ -937,6 +1110,8 @@ static void psyz_stop() {
     xa.active = 0;
     data_read_active = 0;
     data_sector_valid = 0;
+    music.pcm = music_next.pcm = NULL;
+    music_keep = 0;
     close_track_file();
     cd_buf_pos = 0;
     cd_buf_count = 0;

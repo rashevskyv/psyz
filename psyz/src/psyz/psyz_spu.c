@@ -1,6 +1,8 @@
 #include <psyz.h>
 #include <psyz/log.h>
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "spu_voice.h"
 
@@ -44,6 +46,24 @@ static struct {
 } spu;
 
 u8* Psyz_SpuGetRam(void) { return spu.ram; }
+
+unsigned Psyz_SpuTicks(void) { return spu.ticks; }
+
+// tests: PSYZ_CD_CAPTURE=<file> writes 4 s16 per output frame: the CD
+// samples before and after the CD volume
+static FILE* cd_capture;
+static void cd_capture_frame(int l, int r, int lv, int rv) {
+    static int tried;
+    if (!tried) {
+        const char* path = getenv("PSYZ_CD_CAPTURE");
+        tried = 1;
+        cd_capture = path ? fopen(path, "wb") : NULL;
+    }
+    if (cd_capture) {
+        short f[4] = {(short)l, (short)r, clamp16(lv), clamp16(rv)};
+        fwrite(f, sizeof(f), 1, cd_capture);
+    }
+}
 
 void Psyz_SpuInit(void) {
     if (spu.initialized)
@@ -386,6 +406,13 @@ static void spu_tick(short* out) {
         left_sum += (cd_left * rxx->cd_vol.left) >> 14;
         right_sum += (cd_right * rxx->cd_vol.right) >> 14;
     }
+    cd_capture_frame(cd_left, cd_right,
+                     spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE
+                         ? (cd_left * rxx->cd_vol.left) >> 14
+                         : 0,
+                     spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE
+                         ? (cd_right * rxx->cd_vol.right) >> 14
+                         : 0);
 
     out[0] = clamp16(
         (clamp16(left_sum >> 1) * spu_volume(rxx->main_vol.left, 0x7FFE)) >>

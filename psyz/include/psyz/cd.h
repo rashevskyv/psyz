@@ -78,6 +78,30 @@ void Psyz_CdSetReadCB(PsyzCdReadCB cb);
  */
 long Psyz_CdSetPcmOverride(const char* path);
 
+/**
+ * @brief Play decoded music at the next XA read in place of the disk
+ *
+ * The next CdlReadN or CdlReadS in CdlModeRT plays pcm instead of the
+ * sectors at CD_pos: `frames` s16 stereo frames at PSYZ_SPU_SAMPLE_RATE, no
+ * resampling. *ready frames are decoded; a decoder may grow it under
+ * Psyz_AudioLock while the music plays. Playback starts at pos. When
+ * loop_b > loop_a it jumps from loop_b back to loop_a, with a linear
+ * crossfade over the xfade frames before loop_b; else it ends at `frames`
+ * and gives silence, as an XA channel does. Pause, volume and mute act as on
+ * XA. The caller keeps pcm alive while Psyz_CdMusicUses(pcm) is 1.
+ */
+void Psyz_CdSetMusic(const short* pcm, const size_t* ready, size_t frames,
+                     size_t pos, size_t loop_a, size_t loop_b, size_t xfade);
+
+/** @brief The next XA read keeps the playing music at its position */
+void Psyz_CdKeepMusic(void);
+
+/** @brief Play position of pcm in frames, or -1 when it does not play */
+long Psyz_CdMusicPos(const short* pcm);
+
+/** @brief 1 while pcm is armed or playing (psyz may read it) */
+int Psyz_CdMusicUses(const short* pcm);
+
 #ifdef __cplusplus
 }
 #endif

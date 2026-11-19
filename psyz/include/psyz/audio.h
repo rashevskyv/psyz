@@ -52,6 +52,13 @@ void Psyz_AudioLock(void);
  */
 void Psyz_AudioUnlock(void);
 
+/**
+ * @brief Output frames the SPU has mixed so far: the audio clock
+ *
+ * It stops while the audio device is paused. For start-latency logs.
+ */
+unsigned Psyz_SpuTicks(void);
+
 #ifdef __cplusplus
 }
 #endif
