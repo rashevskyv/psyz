@@ -35,6 +35,8 @@ typedef struct {
     int tw, th;
     size_t bytes;
     unsigned last_use;
+    SDL_AtomicInt decoding; // 1: on the thread, 2: done in decoded
+    SDL_Surface* decoded;
 } HdFile;
 
 typedef struct {
@@ -52,7 +54,13 @@ static HdDraw hd_draw;
 static const HdDraw* hd_cur; // the HD primitive of the next flush
 static int hd_recent;        // frames left in which HD forces AUTO resolution
 static bool hd_res_failed;
-static bool hd_on = true; // Psyz_HdTexEnable
+static int hd_on = 1; // Psyz_HdTexEnable: 0 off, 1 all, 2 Psyz_HdTexAllow only
+#define HD_MAX_ALLOW 8
+#define HD_ALLOW_KEEP 600 // frames the allow-listed PNGs stay after the last use
+static struct {
+    int x, y, w, h, bpp;
+} hd_allow[HD_MAX_ALLOW];
+static int hd_allow_count;
 static unsigned hd_frame = 16;
 static size_t hd_bytes;
 static struct {
@@ -255,19 +263,65 @@ static void Hd_Evict(size_t need) {
     }
 }
 
-static bool Hd_Load(HdFile* f) {
-    if (f->tex || f->failed) {
-        return f->tex != 0;
-    }
-    f->failed = true; // until it loads
-    Uint64 t0 = SDL_GetPerformanceCounter();
-    SDL_Surface* s = SDL_LoadPNG(f->path);
+// RGBA32, premultiplied alpha; any thread
+static SDL_Surface* Hd_Decode(const char* path) {
+    SDL_Surface* s = SDL_LoadPNG(path);
     SDL_Surface* c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32) : NULL;
     if (s) {
         SDL_DestroySurface(s);
     }
     if (!c) {
-        fprintf(stderr, "[hd] %s: %s\n", f->path, SDL_GetError());
+        fprintf(stderr, "[hd] %s: %s\n", path, SDL_GetError());
+        return NULL;
+    }
+    for (int y = 0; y < c->h; y++) {
+        u8* p = (u8*)c->pixels + (size_t)y * c->pitch;
+        for (int x = 0; x < c->w; x++, p += 4) {
+            p[0] = (u8)((p[0] * p[3] + 127) / 255);
+            p[1] = (u8)((p[1] * p[3] + 127) / 255);
+            p[2] = (u8)((p[2] * p[3] + 127) / 255);
+        }
+    }
+    return c;
+}
+
+static int SDLCALL Hd_DecodeThread(void* p) {
+    HdFile* f = p;
+    f->decoded = Hd_Decode(f->path);
+    SDL_SetAtomicInt(&f->decoding, 2);
+    return 0;
+}
+
+// async: the PNG decodes on a thread, the caller draws the stock texels
+// until a later call uploads it (no frame waits for a decode)
+static bool Hd_Load(HdFile* f, bool async) {
+    if (f->tex || f->failed) {
+        return f->tex != 0;
+    }
+    const int state = SDL_GetAtomicInt(&f->decoding);
+    if (state == 1) {
+        return false;
+    }
+    Uint64 t0 = SDL_GetPerformanceCounter();
+    SDL_Surface* c;
+    if (state == 2) {
+        c = f->decoded;
+        f->decoded = NULL;
+        SDL_SetAtomicInt(&f->decoding, 0);
+    } else if (async) {
+        SDL_SetAtomicInt(&f->decoding, 1);
+        SDL_Thread* t = SDL_CreateThread(Hd_DecodeThread, "hd", f);
+        if (t) {
+            SDL_DetachThread(t);
+            return false;
+        }
+        SDL_SetAtomicInt(&f->decoding, 0);
+        c = Hd_Decode(f->path);
+    } else {
+        c = Hd_Decode(f->path);
+    }
+    f->failed = true; // until it loads
+    if (!c) {
         return false;
     }
     GLint max_size = 0;
@@ -278,14 +332,6 @@ static bool Hd_Load(HdFile* f) {
                 f->path, c->w, c->h, limit);
         SDL_DestroySurface(c);
         return false;
-    }
-    for (int y = 0; y < c->h; y++) { // premultiplied alpha
-        u8* p = (u8*)c->pixels + (size_t)y * c->pitch;
-        for (int x = 0; x < c->w; x++, p += 4) {
-            p[0] = (u8)((p[0] * p[3] + 127) / 255);
-            p[1] = (u8)((p[1] * p[3] + 127) / 255);
-            p[2] = (u8)((p[2] * p[3] + 127) / 255);
-        }
     }
     Uint64 t1 = SDL_GetPerformanceCounter();
     f->tw = c->w;
@@ -311,10 +357,11 @@ static bool Hd_Load(HdFile* f) {
     hd_bytes += f->bytes;
     f->failed = false;
     fprintf(stderr,
-            "[hd] %s loaded: %dx%d, %u KB, decode %.1f ms, upload %.1f ms "
+            "[hd] %s loaded: %dx%d, %u KB, decode %.1f ms%s, upload %.1f ms "
             "(GL_MAX_TEXTURE_SIZE %d, %u KB live)\n",
             f->path, f->tw, f->th, (unsigned)(f->bytes >> 10),
             GetElapsedMicroseconds(t0, t1) / 1000.0,
+            state == 2 ? " (on a thread before)" : "",
             GetElapsedMicroseconds(t1, SDL_GetPerformanceCounter()) / 1000.0,
             max_size, (unsigned)(hd_bytes >> 10));
     return true;
@@ -362,7 +409,7 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
             r->dirty = false;
         }
         HdFile* f = Hd_Find(ri, r->hash, -1);
-        if (f && Hd_Load(f)) {
+        if (f && Hd_Load(f, false)) {
             *tw = f->tw;
             *th = f->th;
             return 1;
@@ -371,7 +418,30 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
     return 0;
 }
 
-void Psyz_HdTexEnable(int on) { hd_on = on != 0; }
+void Psyz_HdTexEnable(int on) { hd_on = on; }
+
+int Psyz_HdTexAllow(int x, int y, int w, int h, int bpp) {
+    if (hd_allow_count == HD_MAX_ALLOW) {
+        return 0;
+    }
+    hd_allow[hd_allow_count].x = x;
+    hd_allow[hd_allow_count].y = y;
+    hd_allow[hd_allow_count].w = w;
+    hd_allow[hd_allow_count].h = h;
+    hd_allow[hd_allow_count++].bpp = bpp;
+    return 1;
+}
+
+static bool Hd_Allowed(const HdRect* r) {
+    for (int i = 0; i < hd_allow_count; i++) {
+        if (hd_allow[i].x == r->x && hd_allow[i].y == r->y &&
+            hd_allow[i].w == r->w && hd_allow[i].h == r->h &&
+            hd_allow[i].bpp == r->bpp) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static void Hd_LogMiss(int ri, u32 hash, u32 clut) {
     const HdRect* r = &hd_rects[ri];
@@ -505,6 +575,26 @@ static void Hd_EndFrame(void) {
         Hd_DumpWrite(&hd_dump[i]);
     }
     hd_dump_count = 0;
+    // the allow-listed PNGs (dialogue portraits) go together when none of
+    // them was drawn for HD_ALLOW_KEEP frames: the scene is over
+    unsigned last = 0;
+    for (int i = 0; i < hd_count; i++) {
+        HdFile* f = &hd_files[i];
+        if (f->tex && f->last_use > last && Hd_Allowed(&hd_rects[f->rect])) {
+            last = f->last_use;
+        }
+    }
+    for (int i = 0; last && last + HD_ALLOW_KEEP < hd_frame && i < hd_count;
+         i++) {
+        HdFile* f = &hd_files[i];
+        if (f->tex && Hd_Allowed(&hd_rects[f->rect])) {
+            glDeleteTextures(1, &f->tex);
+            f->tex = 0;
+            hd_bytes -= f->bytes;
+            fprintf(stderr, "[hd] %s released (%u KB live)\n", f->path,
+                    (unsigned)(hd_bytes >> 10));
+        }
+    }
 }
 
 // a 16-bit primitive that samples inside the kept rect
@@ -566,7 +656,8 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
     for (int ri = 0; ri < hd_rect_count; ri++) {
         HdRect* r = &hd_rects[ri];
         if (r->bpp != bpp || hx0 < r->x || hx1 >= r->x + r->w || hy0 < r->y ||
-            hy1 >= r->y + r->h || r->poisoned) {
+            hy1 >= r->y + r->h || r->poisoned ||
+            (hd_on == 2 && !Hd_Allowed(r))) {
             continue;
         }
         if (r->dirty) {
@@ -583,14 +674,16 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             Hd_LogMiss(ri, r->hash, clut_hash);
             continue;
         }
-        if (!Hd_Load(f)) {
+        if (!Hd_Load(f, hd_on == 2)) {
             continue;
         }
         if (f->last_use + 2 < hd_frame) {
             fprintf(stderr, "[hd] %s on\n", f->path);
         }
         f->last_use = hd_frame;
-        hd_recent = 2;
+        if (hd_on != 2) {
+            hd_recent = 2; // mode 2 draws at the current resolution
+        }
         const float ox = (float)((r->x - px) * (1 << shift));
         const float oy = (float)(r->y - py);
         const float sw = (float)(r->w * (1 << shift)), sh = (float)r->h;
