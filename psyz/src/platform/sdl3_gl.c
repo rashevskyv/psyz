@@ -33,28 +33,27 @@
 // Psyz_HdTexEnable(2): each HD primitive of the frame is drawn again at
 // present, into the window at the output resolution, over the canvas (which
 // keeps its own resolution, so the PNG would lose its pixels there).
-// The game draws one framebuffer while the other is shown: an entry waits
-// for the present of its own framebuffer, then goes.
+// The game draws one framebuffer while the other is shown: an entry stays
+// for every present of its own framebuffer (VSync(2) presents it twice) and
+// goes at the next draw into that framebuffer.
 #define HD_OVER_MAX 8
 static struct HdOver {
     Vertex v[4];
     unsigned short idx[6];
     int ni, fb;
-    unsigned gen; // hd_over_gen when recorded
     int x0, y0, x1, y1; // VRAM box
     float offset[2], half[2], target[2];
     HdDraw hd;
-    bool hidden;
+    bool hidden, shown;
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
-static unsigned hd_over_gen; // one step per present
+static bool hd_over_full_logged;
 
-// drops the entries of framebuffer fb, or only those of an earlier frame
-static void Hd_OverDrop(int fb, bool old_only) {
+// a new frame in framebuffer fb: the entries shown from it go
+static void Hd_OverDropShown(int fb) {
     int n = 0;
     for (int i = 0; i < hd_over_count; i++) {
-        if (hd_over[i].fb != fb ||
-            (old_only && hd_over[i].gen == hd_over_gen)) {
+        if (hd_over[i].fb != fb || !hd_over[i].shown) {
             hd_over[n++] = hd_over[i];
         }
     }
@@ -1108,7 +1107,6 @@ static void PlatformBackend_Present(void) {
                               present_linear ? GL_LINEAR : GL_NEAREST);
             if (hd_over_count) {
                 Hd_DrawOver(fb_index, p, win.h);
-                Hd_OverDrop(fb_index, false);
             }
         }
     } else if (disp_on) {
@@ -1119,7 +1117,6 @@ static void PlatformBackend_Present(void) {
     if (fb_index < 0) {
         hd_over_count = 0;
     }
-    hd_over_gen++;
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
@@ -1519,17 +1516,20 @@ static void Hd_OverHide(const Vertex* v, int nv) {
     x1 += draw_offset.x;
     y0 += draw_offset.y;
     y1 += draw_offset.y;
+    // the framebuffer this primitive goes to (the batch flushes on an area
+    // change); entries of the other one wait for their present
+    const int fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
     for (int i = 0; i < hd_over_count; i++) {
-        if (!hd_over[i].hidden && hd_over[i].gen == hd_over_gen &&
+        if (!hd_over[i].hidden && !hd_over[i].shown && hd_over[i].fb == fb &&
             x0 < hd_over[i].x1 && hd_over[i].x0 < x1 &&
             y0 < hd_over[i].y1 && hd_over[i].y0 < y1) {
             hd_over[i].hidden = true;
             if (hd_over_hidden_logs < 8) {
                 hd_over_hidden_logs++;
-                INFOF("HD over %d,%d-%d,%d hidden by a primitive at "
+                INFOF("HD over %d,%d-%d,%d (fb %d) hidden by a primitive at "
                       "%d,%d-%d,%d",
                       hd_over[i].x0, hd_over[i].y0, hd_over[i].x1,
-                      hd_over[i].y1, x0, y0, x1, y1);
+                      hd_over[i].y1, fb, x0, y0, x1, y1);
             }
         }
     }
@@ -2231,9 +2231,15 @@ void Draw_FlushBuffer(void) {
                     (float)offset.y);
         glUniform2f(uniform_target_size, (float)ndc_size.w / grid_scale_x,
                     (float)ndc_size.h);
+        if (hd_over_count && fb_index >= 0) {
+            Hd_OverDropShown(fb_index);
+        }
         if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
-            n_vertices <= 4 && n_indices <= 6) {
-            Hd_OverDrop(fb_index, true);
+            hd_over_count == HD_OVER_MAX && !hd_over_full_logged) {
+            hd_over_full_logged = true;
+            INFOF("HD over: more than %d HD primitives in a frame, the rest "
+                  "stay at the canvas resolution",
+                  HD_OVER_MAX);
         }
         if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
             n_vertices <= 4 && n_indices <= 6 &&
@@ -2243,7 +2249,7 @@ void Draw_FlushBuffer(void) {
             memcpy(o->idx, index_buf, sizeof(*index_buf) * n_indices);
             o->ni = n_indices;
             o->fb = fb_index;
-            o->gen = hd_over_gen;
+            o->shown = false;
             o->x0 = o->x1 = vertex_buf[0].x;
             o->y0 = o->y1 = vertex_buf[0].y;
             for (int i = 1; i < n_vertices; i++) {
@@ -2349,8 +2355,12 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glUniform1i(uniform_hd_on, 1);
     SetBlendMode(BLEND_ADD);
     for (int i = 0; i < hd_over_count; i++) {
-        const struct HdOver* o = &hd_over[i];
-        if (o->hidden || o->fb != fb) {
+        struct HdOver* o = &hd_over[i];
+        if (o->fb != fb) {
+            continue;
+        }
+        o->shown = true;
+        if (o->hidden) {
             continue;
         }
         glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(o->v), o->v);
