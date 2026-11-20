@@ -76,6 +76,36 @@ static int FindOverlay(const char* name) {
     return -1;
 }
 
+// The .data and .bss of an overlay hold many globals. Under AddressSanitizer
+// each global has a poisoned redzone, so memcpy and memset over the whole
+// section stop the program. These copies skip the check; the redzone
+// bytes have no meaning, and their shadow does not change.
+#if defined(__SANITIZE_ADDRESS__)
+#define OVL_NO_ASAN __attribute__((no_sanitize_address))
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define OVL_NO_ASAN __attribute__((no_sanitize_address))
+#endif
+#endif
+#ifdef OVL_NO_ASAN
+OVL_NO_ASAN static void OvlCopy(void* dst, const void* src, size_t len) {
+    volatile unsigned char* d = dst;
+    const volatile unsigned char* s = src;
+    while (len--) {
+        *d++ = *s++;
+    }
+}
+OVL_NO_ASAN static void OvlZero(void* dst, size_t len) {
+    volatile unsigned char* d = dst;
+    while (len--) {
+        *d++ = 0;
+    }
+}
+#else
+#define OvlCopy memcpy
+#define OvlZero(dst, len) memset(dst, 0, len)
+#endif
+
 static int ResetOverlayMemory(int idx) {
     const PsyzVitaOverlay* ovl = g_PsyzVitaOverlays[idx];
     if (ovl->data && ovl->data_len) {
@@ -87,13 +117,13 @@ static int ResetOverlayMemory(int idx) {
                        ovl->name, ovl->data_len);
                 return -1;
             }
-            memcpy(ovl_data_snapshot[idx], ovl->data, ovl->data_len);
+            OvlCopy(ovl_data_snapshot[idx], ovl->data, ovl->data_len);
         } else {
-            memcpy(ovl->data, ovl_data_snapshot[idx], ovl->data_len);
+            OvlCopy(ovl->data, ovl_data_snapshot[idx], ovl->data_len);
         }
     }
     if (ovl->bss && ovl->bss_len) {
-        memset(ovl->bss, 0, ovl->bss_len);
+        OvlZero(ovl->bss, ovl->bss_len);
     }
     return 0;
 }
