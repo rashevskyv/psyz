@@ -36,7 +36,9 @@
 // The game draws one framebuffer while the other is shown: an entry stays
 // for every present of its own framebuffer (VSync(2) presents it twice) and
 // goes at the next draw into that framebuffer.
-#define HD_OVER_MAX 8
+// 192: the stage-name dissolve draws 80 one-row strips of one HD picture,
+// kept for both framebuffers
+#define HD_OVER_MAX 192
 static struct HdOver {
     Vertex v[4];
     unsigned short idx[6];
@@ -45,11 +47,18 @@ static struct HdOver {
     float offset[2], half[2], target[2];
     HdDraw hd;
     bool hidden, shown;
+    bool add; // additive: drawn at present only, never hidden
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
 
 // a new frame in framebuffer fb: the entries shown from it go
+// semi-transparent B+F or B+F/4 (abr 1 or 3): the canvas copy and the
+// present copy would add twice, so it goes to the present only; adds commute
+static bool Hd_OverAdditive(const Vertex* v) {
+    return v->a == 0x80 && (v->t & 0x60) != 0x00 && (v->t & 0x60) != 0x40;
+}
+
 static void Hd_OverDropShown(int fb) {
     int n = 0;
     for (int i = 0; i < hd_over_count; i++) {
@@ -1520,8 +1529,10 @@ static void Hd_OverHide(const Vertex* v, int nv) {
     // change); entries of the other one wait for their present
     const int fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
     for (int i = 0; i < hd_over_count; i++) {
-        if (!hd_over[i].hidden && !hd_over[i].shown && hd_over[i].fb == fb &&
-            x0 < hd_over[i].x1 && hd_over[i].x0 < x1 &&
+        // ponytail: an additive entry stays over a later opaque primitive
+        // too; split it into the canvas if such a case shows up
+        if (!hd_over[i].hidden && !hd_over[i].shown && !hd_over[i].add &&
+            hd_over[i].fb == fb && x0 < hd_over[i].x1 && hd_over[i].x0 < x1 &&
             y0 < hd_over[i].y1 && hd_over[i].y0 < y1) {
             hd_over[i].hidden = true;
             if (hd_over_hidden_logs < 8) {
@@ -1538,13 +1549,15 @@ static void Hd_OverHide(const Vertex* v, int nv) {
 // an HD primitive is a draw call of its own: draw order stays exact;
 // primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
-    if (hd_over_count) {
-        Hd_OverHide(vertex_cur, nv);
-    }
     const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
     const HdDraw* hd = !keep && ((hd_on && hd_count) || hd_dump_dir)
                            ? Hd_MatchPrim(vertex_cur, nv)
                            : NULL;
+    // an additive HD primitive leaves the canvas as it is: it hides nothing
+    if (hd_over_count &&
+        !(hd && hd_on == 2 && Hd_OverAdditive(vertex_cur))) {
+        Hd_OverHide(vertex_cur, nv);
+    }
     if (!hd && keep == keep_batch) {
         Draw_EnqueueBuffer(nv, ni);
         return;
@@ -2270,6 +2283,10 @@ void Draw_FlushBuffer(void) {
             o->target[1] = (float)ndc_size.h;
             o->hd = *hd_cur;
             o->hidden = false;
+            o->add = Hd_OverAdditive(&vertex_buf[0]);
+            if (o->add) {
+                n_indices = 0;
+            }
         }
     }
     glUniform1i(uniform_hd_on, keep ? 2 : hd_cur != NULL);
