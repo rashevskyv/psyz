@@ -942,11 +942,15 @@ static void RemoveGamepad(SDL_JoystickID id) {
     UpdatePlatformTouchControls();
 }
 
+extern int g_BackgroundInput;
 void MyPadInit(int mode) {
     (void)mode;
     if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
         // extra mappings (SDL's gamecontrollerdb format) next to the program;
         // SDL ignores a missing file
+        if (g_BackgroundInput) { // joystick events reach an unfocused window
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        }
         if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) {
             SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE,
                         "gamecontrollerdb.txt");
@@ -1149,10 +1153,11 @@ static unsigned int PadRead_Gamepad(struct Gamepad* g) {
     return r;
 }
 
-// background_input = 0 (sotn.ini): a window without the input focus reads no
-// controller (the keyboard and the mouse come from the OS to the focused
-// window only). SOTN_INPUT_ALWAYS=1 keeps the controller (hidden test runs).
-int g_BackgroundInput = 0;
+// background_input (sotn.ini): 1 (the default) = the controller works while the
+// window has no input focus; 0 = a window without focus reads no controller.
+// The keyboard and the mouse come from the OS to the focused window only.
+// SOTN_INPUT_ALWAYS=1 keeps the controller (hidden test runs).
+int g_BackgroundInput = 1;
 static bool InputBlocked(void) {
 #ifdef __SWITCH__
     return false;
