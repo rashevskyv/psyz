@@ -1569,9 +1569,11 @@ static void Draw_EnqueuePrim(int nv, int ni) {
         hd_st.hd_prims += hd != NULL;
     }
     hd_frame_prims += hd != NULL;
-    // an additive HD primitive leaves the canvas as it is: it hides nothing
-    if (hd_over_count &&
-        !(hd && hd->over && Hd_OverAdditive(vertex_cur))) {
+    // an HD primitive that is drawn over the canvas at present hides nothing:
+    // its own entry comes after the earlier ones, so the order stays right.
+    // Hiding the earlier entries drew them at the canvas resolution: the
+    // pick-up banner strips (skewed quads whose boxes overlap) were blocky
+    if (hd_over_count && !(hd && hd->over)) {
         Hd_OverHide(vertex_cur, nv);
     }
     if (!hd && keep == keep_batch) {
