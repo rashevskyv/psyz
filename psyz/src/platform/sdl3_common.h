@@ -1149,6 +1149,26 @@ static unsigned int PadRead_Gamepad(struct Gamepad* g) {
     return r;
 }
 
+// background_input = 0 (sotn.ini): a window without the input focus reads no
+// controller (the keyboard and the mouse come from the OS to the focused
+// window only). SOTN_INPUT_ALWAYS=1 keeps the controller (hidden test runs).
+int g_BackgroundInput = 0;
+static bool InputBlocked(void) {
+#ifdef __SWITCH__
+    return false;
+#else
+    static int always = -1;
+    if (always < 0) {
+        const char* e = getenv("SOTN_INPUT_ALWAYS");
+        always = e && *e == '1';
+    }
+    return !always && !g_BackgroundInput && sdl3_window &&
+           !(SDL_GetWindowFlags(sdl3_window) & SDL_WINDOW_INPUT_FOCUS);
+#endif
+}
+
+int Psyz_ControllerBlocked(void) { return InputBlocked(); }
+
 static unsigned int SinglePadRead(int id) {
     if (!is_pads_init) {
         WARNF("PadInit not called");
@@ -1168,7 +1188,7 @@ static unsigned int SinglePadRead(int id) {
         pressed |= Psyz_IosReadTouchControls();
 #endif
     }
-    return pressed | PadRead_Gamepad(&gamepads[id]);
+    return pressed | (InputBlocked() ? 0 : PadRead_Gamepad(&gamepads[id]));
 }
 
 static unsigned char AxisToByte(short v) {
@@ -1227,7 +1247,7 @@ static void BuildPadFrame(int port, PsyzControllerKind kind, char* buf) {
             break;
         }
         unsigned char rx = 0x80, ry = 0x80, lx = 0x80, ly = 0x80;
-        if (gamepads[port].dev) {
+        if (gamepads[port].dev && !InputBlocked()) {
             SDL_Gamepad* d = gamepads[port].dev;
             rx = AxisToByte(SDL_GetGamepadAxis(d, SDL_GAMEPAD_AXIS_RIGHTX));
             ry = AxisToByte(SDL_GetGamepadAxis(d, SDL_GAMEPAD_AXIS_RIGHTY));
