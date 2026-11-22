@@ -1153,7 +1153,7 @@ static unsigned int PadRead_Gamepad(struct Gamepad* g) {
     return r;
 }
 
-// background_input (sotn.ini): 1 (the default) = the controller works while the
+// controller_background (sotn.ini): 1 (the default) = the controller works while the
 // window has no input focus; 0 = a window without focus reads no controller.
 // The keyboard and the mouse come from the OS to the focused window only.
 // SOTN_INPUT_ALWAYS=1 keeps the controller (hidden test runs).
