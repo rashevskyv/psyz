@@ -3,6 +3,9 @@
 
 // HD texture replacement: loose PNG files that replace a VRAM rectangle.
 // File name: <free text>__<x>_<y>_<w>x<h>_<bpp>_<hash8>[_c<clut8>].png
+// or .hdt: the same picture as BC1/BC3 blocks with mips (tools/hdtex_pack.py);
+// a .hdt wins over a .png of the same key in its folder, the .png stays the
+// fallback when the GPU has no S3TC
 // x y w h are VRAM halfwords, bpp is 4, 8 or 16, hash is the FNV-1a 32 of
 // the rect rows, clut the FNV-1a of the 16 or 256 CLUT words (none: any).
 // The whole PNG maps to the whole rect. A primitive that samples inside an
@@ -16,34 +19,52 @@
 
 #define HD_MAX_RECTS 64
 #define HD_MAX_LOGGED 256
-#define HD_BUDGET ((size_t)64 << 20) // RGBA bytes with mipmaps
+// RGBA bytes with mipmaps. 64 MB was too small for the name entry screen
+// (the owner pack alone needs 78 MB, the 96 glow states of the HD square
+// 33 MB more): every glow state was decoded again on every cycle
+#define HD_BUDGET ((size_t)128 << 20)
 #define HD_MAX_SIZE 2048
+#define HD_HOT 120   // frames after a draw in which no eviction takes it
+#define HD_IDLE 1800 // frames without a draw: a play picture is released
+#define HD_UPLOAD_MS 4.0 // uploads of the async loads in one frame, at most
 
 typedef struct {
     int x, y, w, h, bpp;
     u32 hash;
     bool dirty;    // an upload touched it: hash again at the next sample
     bool poisoned; // a draw wrote into it: no HD until the next upload
+    bool play;     // Psyz_HdTexAddPlayDir: matches in play, in the canvas
 } HdRect;
 
+// a decoded picture: RGBA8 (a PNG, level 0) or the BC1/BC3 levels of a .hdt
 typedef struct {
-    int rect;
+    int fmt; // 0 RGBA8 in s, 1 BC1, 3 BC3 in data
+    int w, h, levels;
+    size_t size;
+    SDL_Surface* s;
+    u8* data;
+} HdImage;
+
+typedef struct {
+    int rect, dir;
     u32 hash, clut;
-    bool has_clut, failed, wide;
+    bool has_clut, failed, wide, packed;
     char* path;
     GLuint tex;
     int tw, th;
     size_t bytes;
-    unsigned last_use;
+    unsigned last_use, retry; // retry: no load before this frame
     SDL_AtomicInt decoding; // 1: on the thread, 2: done in decoded
-    SDL_Surface* decoded;
+    HdImage* decoded;
 } HdFile;
 
 typedef struct {
     GLuint tex;
     float map[4];   // rect origin and size in texels, relative to the page
-    float clamp[4]; // primitive UV box in PNG coordinates
+    float clamp[4]; // primitive UV box in PNG coordinates; x < 0: repeat
+    bool over;      // mode 2: drawn again over the canvas at present
 } HdDraw;
+static bool hd_add_play;
 
 static u16 hd_shadow[VRAM_W * VRAM_H]; // CPU copy of VRAM, kept from boot
 static HdRect hd_rects[HD_MAX_RECTS];
@@ -74,7 +95,23 @@ static struct {
     int x, y, w, h;
 } hd_keep;
 
+// Psyz_HdTexStats: counters of the frames since the last log line
+#define HD_STATS_FRAMES 120
+static int hd_stats_on;
+static struct {
+    unsigned frames, flushes, hd_prims, loads, evicts, vram_loads, res_changes;
+    double hash_kb, match_ms, load_ms;
+    double frame_ms, frame_max, work_ms, work_max, fin_ms, fin_max, swap_ms;
+    double busy_ms, busy_max;
+} hd_st;
+static unsigned hd_shown[2]; // the last frame: HD draws, uploads (overlay)
+static unsigned hd_frame_prims, hd_frame_loads;
+static double hd_frame_upload_ms; // Hd_Load time of this frame
+
 static u32 Hd_Fnv(int x, int y, int w, int h) {
+    if (hd_stats_on) {
+        hd_st.hash_kb += w * h * 2 / 1024.0;
+    }
     u32 hash = 0x811C9DC5;
     for (int r = 0; r < h; r++) {
         const u8* p = (const u8*)&hd_shadow[(y + r) * VRAM_W + x];
@@ -124,6 +161,7 @@ static void Hd_ShadowLoad(const PS1_RECT* rect, const u16* p) {
         memcpy(&hd_shadow[(y + r) * VRAM_W + x],
                p + (size_t)(sy + r) * rect->w + sx, (size_t)w * 2);
     }
+    hd_st.vram_loads++;
     Hd_Mark(x, y, w, h, false);
 }
 
@@ -156,11 +194,13 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
     for (s = strstr(name, "__"); s; s = strstr(s + 1, "__")) {
         key = s + 2;
     }
-    if (!key || len < 4 || SDL_strcasecmp(name + len - 4, ".png")) {
+    if (!key || len < 4 || (SDL_strcasecmp(name + len - 4, ".png") &&
+                            SDL_strcasecmp(name + len - 4, ".hdt"))) {
         return false;
     }
     memset(f, 0, sizeof(*f));
     memset(r, 0, sizeof(*r));
+    f->packed = !SDL_strcasecmp(name + len - 4, ".hdt");
     f->wide = key - 2 - name >= 4 && !SDL_strncasecmp(key - 6, "_169", 4);
     if (sscanf(key, "%d_%d_%dx%d_%d_%8x%n", &r->x, &r->y, &r->w, &r->h,
                &r->bpp, &f->hash, &n) != 6) {
@@ -172,7 +212,7 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
         f->has_clut = true;
         key += n;
     }
-    return !SDL_strcasecmp(key, ".png") &&
+    return !SDL_strcasecmp(key, f->packed ? ".hdt" : ".png") &&
            (r->bpp == 4 || r->bpp == 8 || r->bpp == 16) && r->x >= 0 &&
            r->y >= 0 && r->w > 0 && r->h > 0 && r->x + r->w <= VRAM_W &&
            r->y + r->h <= VRAM_H;
@@ -180,9 +220,11 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
 
 // earlier folders win: a key already indexed is skipped
 int Psyz_HdTexAddDir(const char* dir) {
+    static int dirs;
     DIR* d = opendir(dir);
     struct dirent* e;
-    int added = 0;
+    int added = 0, packed = 0;
+    dirs++;
     if (!d) {
         fprintf(stderr, "[hd] %s: no folder\n", dir);
         return 0;
@@ -209,11 +251,14 @@ int Psyz_HdTexAddDir(const char* dir) {
             r.dirty = true;
             hd_rects[hd_rect_count++] = r;
         }
+        hd_rects[ri].play |= hd_add_play;
         for (i = 0; i < hd_count; i++) {
             HdFile* o = &hd_files[i];
+            // the .png and the .hdt of a key in one folder: both, the
+            // .png is the fallback
             if (o->rect == ri && o->hash == f.hash &&
                 o->has_clut == f.has_clut && o->clut == f.clut &&
-                o->wide == f.wide) {
+                o->wide == f.wide && (o->dir != dirs || o->packed == f.packed)) {
                 break;
             }
         }
@@ -236,42 +281,188 @@ int Psyz_HdTexAddDir(const char* dir) {
         }
         snprintf(f.path, n, "%s/%s", dir, e->d_name);
         f.rect = ri;
+        f.dir = dirs;
         hd_files[hd_count++] = f;
         added++;
+        packed += f.packed;
     }
     closedir(d);
-    fprintf(stderr, "[hd] %s: %d files\n", dir, added);
+    fprintf(stderr, "[hd] %s: %d files (%d .hdt)\n", dir, added, packed);
     return added;
 }
 
-static void Hd_Evict(size_t need) {
-    while (hd_bytes + need > HD_BUDGET) {
+// gameplay pictures (an experiment): the rects of this folder match in play
+// too (Psyz_HdTexEnable 2) and draw in the canvas at the output resolution
+int Psyz_HdTexAddPlayDir(const char* dir) {
+    hd_add_play = true;
+    const int n = Psyz_HdTexAddDir(dir);
+    hd_add_play = false;
+    return n;
+}
+
+static void Hd_Release(HdFile* f, const char* why) {
+    glDeleteTextures(1, &f->tex);
+    f->tex = 0;
+    hd_bytes -= f->bytes;
+    fprintf(stderr, "[hd] %s released, %s (%u KB live)\n", f->path, why,
+            (unsigned)(hd_bytes >> 10));
+}
+
+// GPU bytes of all HD textures; PSYZ_HD_BUDGET_MB sets it (tests, ports)
+static size_t Hd_Budget(void) {
+    static size_t budget;
+    if (!budget) {
+        const char* s = SDL_getenv("PSYZ_HD_BUDGET_MB");
+        budget = s && atoi(s) > 0 ? (size_t)atoi(s) << 20 : HD_BUDGET;
+    }
+    return budget;
+}
+
+// least recently used first, never one drawn in the last HD_HOT frames (a
+// palette cycle or the other half of a scene): false when the rest is hot,
+// then the new one stays stock instead of two pictures taking turns
+static bool Hd_Evict(size_t need) {
+    while (hd_bytes + need > Hd_Budget()) {
         HdFile* old = NULL;
         for (int i = 0; i < hd_count; i++) {
             HdFile* f = &hd_files[i];
-            if (f->tex && f->last_use != hd_frame &&
+            if (f->tex && f->last_use + HD_HOT < hd_frame &&
                 (!old || f->last_use < old->last_use)) {
                 old = f;
             }
         }
         if (!old) {
-            return;
+            return false;
         }
-        glDeleteTextures(1, &old->tex);
-        old->tex = 0;
-        hd_bytes -= old->bytes;
+        Hd_Release(old, "over the budget");
+        hd_st.evicts++;
+    }
+    return true;
+}
+
+static void Hd_FreeImage(HdImage* img) {
+    if (img) {
+        if (img->s) {
+            SDL_DestroySurface(img->s);
+        }
+        free(img);
     }
 }
 
-// RGBA32, premultiplied alpha; any thread
-static SDL_Surface* Hd_Decode(const char* path) {
-    SDL_Surface* s = SDL_LoadPNG(path);
+// the extra length bytes of an LZ4 token nibble of 15
+static bool Hd_Lz4Len(const u8** s, const u8* se, size_t* len) {
+    for (u8 b = 255; *len >= 15 && b == 255; *len += b) {
+        if (*s >= se) {
+            return false;
+        }
+        b = *(*s)++;
+    }
+    return true;
+}
+
+// an LZ4 block (no frame), every read and write bounds checked
+static bool Hd_Lz4(const u8* s, size_t sn, u8* d, size_t dn) {
+    const u8* se = s + sn;
+    u8 *dp = d, *de = d + dn;
+    while (s < se) {
+        const unsigned tok = *s++;
+        size_t len = tok >> 4;
+        if (!Hd_Lz4Len(&s, se, &len)) {
+            return false;
+        }
+        if ((size_t)(se - s) < len || (size_t)(de - dp) < len) {
+            return false;
+        }
+        memcpy(dp, s, len);
+        dp += len;
+        s += len;
+        if (s == se) {
+            break; // the last sequence: literals only
+        }
+        if (se - s < 2) {
+            return false;
+        }
+        const size_t off = s[0] | (s[1] << 8);
+        s += 2;
+        len = tok & 15;
+        if (!Hd_Lz4Len(&s, se, &len)) {
+            return false;
+        }
+        len += 4;
+        if (!off || off > (size_t)(dp - d) || (size_t)(de - dp) < len) {
+            return false;
+        }
+        for (const u8* m = dp - off; len; len--) {
+            *dp++ = *m++; // the match may overlap its own output
+        }
+    }
+    return dp == de;
+}
+
+static size_t Hd_LevelSize(int fmt, int w, int h) {
+    return (size_t)((w + 3) / 4) * ((h + 3) / 4) * (fmt == 1 ? 8 : 16);
+}
+
+// .hdt (tools/hdtex_pack.py): "PSYZHDT1", u32 format, u16 w h levels codec,
+// u32 raw and packed size (little endian), the packed levels
+static HdImage* Hd_ReadPacked(const char* path) {
+    size_t n = 0;
+    u8* file = SDL_LoadFile(path, &n);
+    HdImage* img = NULL;
+    u32 fmt = 0, raw = 0, packed = 0;
+    u16 w = 0, h = 0, levels = 0, codec = 0;
+    if (file && n >= 28 && !memcmp(file, "PSYZHDT1", 8)) {
+        memcpy(&fmt, file + 8, 4);
+        memcpy(&w, file + 12, 2);
+        memcpy(&h, file + 14, 2);
+        memcpy(&levels, file + 16, 2);
+        memcpy(&codec, file + 18, 2);
+        memcpy(&raw, file + 20, 4);
+        memcpy(&packed, file + 24, 4);
+    }
+    size_t want = 0;
+    for (int i = 0, lw = w, lh = h; i < levels && i < 16; i++) {
+        want += Hd_LevelSize((int)fmt, lw, lh);
+        lw = MAX(1, lw / 2);
+        lh = MAX(1, lh / 2);
+    }
+    if ((fmt == 1 || fmt == 3) && w && h && levels && levels <= 16 &&
+        want == raw && packed == n - 28 && codec <= 1 &&
+        (codec || packed == raw)) {
+        img = malloc(sizeof(*img) + raw);
+    }
+    if (img) {
+        *img = (HdImage){(int)fmt, w, h, levels, raw, NULL, (u8*)(img + 1)};
+        if (!codec) {
+            memcpy(img->data, file + 28, raw);
+        } else if (!Hd_Lz4(file + 28, packed, img->data, raw)) {
+            free(img);
+            img = NULL;
+        }
+    }
+    if (!img) {
+        fprintf(stderr, "[hd] %s: not a valid .hdt\n", path);
+    }
+    SDL_free(file);
+    return img;
+}
+
+// RGBA32, premultiplied alpha, or the GPU blocks of a .hdt; any thread
+static HdImage* Hd_Decode(const HdFile* f) {
+    if (f->packed) {
+        return Hd_ReadPacked(f->path);
+    }
+    SDL_Surface* s = SDL_LoadPNG(f->path);
     SDL_Surface* c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32) : NULL;
+    HdImage* img = c ? malloc(sizeof(*img)) : NULL;
     if (s) {
         SDL_DestroySurface(s);
     }
-    if (!c) {
-        fprintf(stderr, "[hd] %s: %s\n", path, SDL_GetError());
+    if (!img) {
+        fprintf(stderr, "[hd] %s: %s\n", f->path, SDL_GetError());
+        if (c) {
+            SDL_DestroySurface(c);
+        }
         return NULL;
     }
     for (int y = 0; y < c->h; y++) {
@@ -282,28 +473,50 @@ static SDL_Surface* Hd_Decode(const char* path) {
             p[2] = (u8)((p[2] * p[3] + 127) / 255);
         }
     }
-    return c;
+    *img = (HdImage){0, c->w, c->h, 1, (size_t)c->w * c->h * 4 * 4 / 3, c,
+                     NULL};
+    return img;
 }
 
 static int SDLCALL Hd_DecodeThread(void* p) {
     HdFile* f = p;
-    f->decoded = Hd_Decode(f->path);
+    f->decoded = Hd_Decode(f);
     SDL_SetAtomicInt(&f->decoding, 2);
     return 0;
 }
 
-// async: the PNG decodes on a thread, the caller draws the stock texels
+// S3TC (BC1, BC3) on this GPU; checked on the GL thread at the first load
+static int hd_s3tc = -1;
+
+// async: the picture decodes on a thread, the caller draws the stock texels
 // until a later call uploads it (no frame waits for a decode)
 static bool Hd_Load(HdFile* f, bool async) {
     if (f->tex || f->failed) {
         return f->tex != 0;
     }
+    if (hd_s3tc < 0) {
+        // PSYZ_HD_NO_S3TC=1 tests the .png fallback on any GPU
+        hd_s3tc =
+            SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc") &&
+            !SDL_getenv("PSYZ_HD_NO_S3TC");
+        fprintf(stderr, "[hd] S3TC (.hdt files): %s\n",
+                hd_s3tc ? "yes" : "no, the .png files only");
+    }
+    if (f->packed && !hd_s3tc) {
+        f->failed = true; // Hd_Find takes the .png of the key
+        return false;
+    }
     const int state = SDL_GetAtomicInt(&f->decoding);
-    if (state == 1) {
+    if (state == 1 || hd_frame < f->retry) {
+        return false;
+    }
+    // async loads share HD_UPLOAD_MS a frame: a stage start spreads its
+    // uploads over a few frames instead of one long frame
+    if (async && state == 2 && hd_frame_upload_ms >= HD_UPLOAD_MS) {
         return false;
     }
     Uint64 t0 = SDL_GetPerformanceCounter();
-    SDL_Surface* c;
+    HdImage* c;
     if (state == 2) {
         c = f->decoded;
         f->decoded = NULL;
@@ -316,28 +529,45 @@ static bool Hd_Load(HdFile* f, bool async) {
             return false;
         }
         SDL_SetAtomicInt(&f->decoding, 0);
-        c = Hd_Decode(f->path);
+        c = Hd_Decode(f);
     } else {
-        c = Hd_Decode(f->path);
+        c = Hd_Decode(f);
     }
     f->failed = true; // until it loads
     if (!c) {
         return false;
     }
-    GLint max_size = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+    // once: a GL query waits for the driver thread (NVIDIA)
+    static GLint max_size;
+    if (!max_size) {
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+    }
     int limit = MIN(max_size, HD_MAX_SIZE);
     if (c->w > limit || c->h > limit) {
         fprintf(stderr, "[hd] %s: %dx%d is larger than %d, skipped\n",
                 f->path, c->w, c->h, limit);
-        SDL_DestroySurface(c);
+        Hd_FreeImage(c);
         return false;
     }
     Uint64 t1 = SDL_GetPerformanceCounter();
     f->tw = c->w;
     f->th = c->h;
-    f->bytes = (size_t)c->w * c->h * 4 * 4 / 3;
-    Hd_Evict(f->bytes);
+    f->bytes = c->size;
+    if (!Hd_Evict(f->bytes)) {
+        if (!f->retry) {
+            fprintf(stderr,
+                    "[hd] %s: no room, %u KB of %u KB drawn in the last %d "
+                    "frames; stock until one is free\n",
+                    f->path, (unsigned)(hd_bytes >> 10),
+                    (unsigned)(Hd_Budget() >> 10), HD_HOT);
+        }
+        f->retry = hd_frame + 60;
+        f->failed = false;
+        Hd_FreeImage(c);
+        return false;
+    }
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+    }
     glActiveTexture(GL_TEXTURE1);
     glGenTextures(1, &f->tex);
     glBindTexture(GL_TEXTURE_2D, f->tex);
@@ -346,21 +576,51 @@ static bool Hd_Load(HdFile* f, bool async) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, c->pitch / 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->w, c->h, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, c->pixels);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if (c->fmt) {
+        // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, _DXT5_EXT: the stored mips
+        const GLenum gf = c->fmt == 1 ? 0x83F1 : 0x83F3;
+        const u8* p = c->data;
+        for (int i = 0, w = c->w, h = c->h; i < c->levels; i++) {
+            const size_t n = Hd_LevelSize(c->fmt, w, h);
+            glCompressedTexImage2D(
+                GL_TEXTURE_2D, i, gf, w, h, 0, (GLsizei)n, p);
+            p += n;
+            w = MAX(1, w / 2);
+            h = MAX(1, h / 2);
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, c->levels - 1);
+    } else {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, c->s->pitch / 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->w, c->h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, c->s->pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
     glActiveTexture(GL_TEXTURE0);
-    SDL_DestroySurface(c);
+    const int fmt = c->fmt;
+    Hd_FreeImage(c);
+    // this sync is wanted: the upload time then holds the driver's work, so
+    // HD_UPLOAD_MS spreads the uploads (without it glFinish took the cost)
+    if (glGetError() != GL_NO_ERROR) {
+        fprintf(stderr, "[hd] %s: the GPU refused it\n", f->path);
+        glDeleteTextures(1, &f->tex);
+        f->tex = 0;
+        return false;
+    }
     hd_bytes += f->bytes;
     f->failed = false;
+    hd_st.loads++;
+    hd_frame_loads++;
+    const double ms =
+        GetElapsedMicroseconds(t0, SDL_GetPerformanceCounter()) / 1000.0;
+    hd_st.load_ms += ms;
+    hd_frame_upload_ms += ms;
     fprintf(stderr,
-            "[hd] %s loaded: %dx%d, %u KB, decode %.1f ms%s, upload %.1f ms "
-            "(GL_MAX_TEXTURE_SIZE %d, %u KB live)\n",
-            f->path, f->tw, f->th, (unsigned)(f->bytes >> 10),
-            GetElapsedMicroseconds(t0, t1) / 1000.0,
+            "[hd] %s loaded: %dx%d %s, %u KB, decode %.1f ms%s, upload %.1f "
+            "ms (GL_MAX_TEXTURE_SIZE %d, %u KB live)\n",
+            f->path, f->tw, f->th, fmt == 1 ? "BC1" : fmt == 3 ? "BC3" : "RGBA",
+            (unsigned)(f->bytes >> 10), GetElapsedMicroseconds(t0, t1) / 1000.0,
             state == 2 ? " (on a thread before)" : "",
             GetElapsedMicroseconds(t1, SDL_GetPerformanceCounter()) / 1000.0,
             max_size, (unsigned)(hd_bytes >> 10));
@@ -373,9 +633,10 @@ static bool Hd_Wide(void) {
     return l.native && l.canvas.w * 3 > l.canvas.h * 4;
 }
 
-// clut < 0: any; a "_169" file wins on a wide canvas, is skipped elsewhere
+// clut < 0: any; a "_169" file wins on a wide canvas, is skipped elsewhere;
+// a .hdt wins over the .png of its key (that one stays the fallback)
 static HdFile* Hd_Find(int ri, u32 hash, long long clut) {
-    HdFile* plain = NULL;
+    HdFile *plain = NULL, *wide_f = NULL;
     int wide = -1;
     for (int i = 0; i < hd_count; i++) {
         HdFile* o = &hd_files[i];
@@ -384,17 +645,17 @@ static HdFile* Hd_Find(int ri, u32 hash, long long clut) {
             continue;
         }
         if (!o->wide) {
-            plain = plain ? plain : o;
+            plain = !plain || (o->packed && !plain->packed) ? o : plain;
             continue;
         }
         if (wide < 0) {
             wide = Hd_Wide();
         }
         if (wide) {
-            return o;
+            wide_f = !wide_f || (o->packed && !wide_f->packed) ? o : wide_f;
         }
     }
-    return plain;
+    return wide_f ? wide_f : plain;
 }
 
 int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
@@ -419,6 +680,66 @@ int Psyz_HdTexSize(int x, int y, int w, int h, int bpp, int* tw, int* th) {
 }
 
 void Psyz_HdTexEnable(int on) { hd_on = on; }
+
+void Psyz_HdTexHoldRes(void) { hd_recent = 2; }
+
+void Psyz_HdTexStats(int on) {
+    hd_stats_on = on;
+    memset(&hd_st, 0, sizeof(hd_st));
+}
+
+int Psyz_HdTexGetStats(int* draws, int* uploads) {
+    *draws = (int)hd_shown[0];
+    *uploads = (int)hd_shown[1];
+    return hd_stats_on;
+}
+
+// at each present: t0 its start, start the end of the frame limiter wait
+// (the frame's work is start..fin0), fin0/fin1 around glFinish, swap after
+// the swap
+static void Hd_StatsFrame(Uint64 t0, Uint64 start, Uint64 fin0, Uint64 fin1,
+                          Uint64 swap, unsigned res) {
+    static Uint64 last_t0;
+    hd_shown[0] = hd_frame_prims;
+    hd_shown[1] = hd_frame_loads;
+    hd_frame_prims = hd_frame_loads = 0;
+    if (!hd_stats_on) {
+        return;
+    }
+    if (last_t0) {
+        const double f = GetElapsedMicroseconds(last_t0, t0) / 1000.0;
+        const double w = GetElapsedMicroseconds(start, fin0) / 1000.0;
+        const double g = GetElapsedMicroseconds(fin0, fin1) / 1000.0;
+        hd_st.frame_ms += f;
+        hd_st.frame_max = MAX(hd_st.frame_max, f);
+        hd_st.work_ms += w;
+        hd_st.work_max = MAX(hd_st.work_max, w);
+        hd_st.fin_ms += g;
+        hd_st.fin_max = MAX(hd_st.fin_max, g);
+        hd_st.busy_ms += w + g;
+        hd_st.busy_max = MAX(hd_st.busy_max, w + g);
+        hd_st.swap_ms += GetElapsedMicroseconds(fin1, swap) / 1000.0;
+        hd_st.frames++;
+    }
+    last_t0 = t0;
+    if (hd_st.frames < HD_STATS_FRAMES) {
+        return;
+    }
+    const double n = hd_st.frames;
+    fprintf(stderr,
+            "[hd] stats %u frames: frame %.2f ms (max %.2f), busy %.2f (max "
+            "%.2f) = work %.2f (max %.2f) + gpu wait %.2f (max %.2f), swap "
+            "%.2f; per frame: %.0f flushes, %.1f HD prims, match %.3f ms, hash "
+            "%.1f KB, %.1f VRAM uploads; loads %u (%.1f ms), evictions %u, res "
+            "changes %u, %u KB live, %ux\n",
+            hd_st.frames, hd_st.frame_ms / n, hd_st.frame_max,
+            hd_st.busy_ms / n, hd_st.busy_max, hd_st.work_ms / n,
+            hd_st.work_max, hd_st.fin_ms / n, hd_st.fin_max, hd_st.swap_ms / n,
+            hd_st.flushes / n, hd_st.hd_prims / n, hd_st.match_ms / n,
+            hd_st.hash_kb / n, hd_st.vram_loads / n, hd_st.loads, hd_st.load_ms,
+            hd_st.evicts, hd_st.res_changes, (unsigned)(hd_bytes >> 10), res);
+    memset(&hd_st, 0, sizeof(hd_st));
+}
 
 int Psyz_HdTexAllow(int x, int y, int w, int h, int bpp) {
     if (hd_allow_count == HD_MAX_ALLOW) {
@@ -575,6 +896,7 @@ static void Hd_EndFrame(void) {
         Hd_DumpWrite(&hd_dump[i]);
     }
     hd_dump_count = 0;
+    hd_frame_upload_ms = 0;
     // the allow-listed PNGs (dialogue portraits) go together when none of
     // them was drawn for HD_ALLOW_KEEP frames: the scene is over
     unsigned last = 0;
@@ -584,15 +906,36 @@ static void Hd_EndFrame(void) {
             last = f->last_use;
         }
     }
-    for (int i = 0; last && last + HD_ALLOW_KEEP < hd_frame && i < hd_count;
-         i++) {
+    for (int i = 0; i < hd_count; i++) {
         HdFile* f = &hd_files[i];
-        if (f->tex && Hd_Allowed(&hd_rects[f->rect])) {
-            glDeleteTextures(1, &f->tex);
-            f->tex = 0;
-            hd_bytes -= f->bytes;
-            fprintf(stderr, "[hd] %s released (%u KB live)\n", f->path,
-                    (unsigned)(hd_bytes >> 10));
+        if (f->tex && Hd_Allowed(&hd_rects[f->rect]) && last &&
+            last + HD_ALLOW_KEEP < hd_frame) {
+            Hd_Release(f, "the scene is over");
+        } else if (f->tex && hd_rects[f->rect].play &&
+                   f->last_use + HD_IDLE < hd_frame) {
+            // a background of an earlier stage; menus stay (LRU at the
+            // budget): a .png menu would decode again on every return
+            Hd_Release(f, "not drawn for 30 s");
+        }
+    }
+    // preload: a play rect that an upload changed gets its pictures on the
+    // decode threads now, so the first draw finds them (no stock frames)
+    for (int ri = 0; hd_on && ri < hd_rect_count; ri++) {
+        HdRect* r = &hd_rects[ri];
+        if (!r->play || !r->dirty || r->poisoned) {
+            continue;
+        }
+        r->hash = Hd_Fnv(r->x, r->y, r->w, r->h);
+        r->dirty = false;
+        HdFile* best = Hd_Find(ri, r->hash, -1);
+        for (int i = 0; best && i < hd_count; i++) {
+            HdFile* f = &hd_files[i];
+            // every palette of the picture (the palette cycles), one format
+            if (f->rect == ri && f->hash == r->hash && !f->tex && !f->failed &&
+                f->packed == best->packed && f->wide == best->wide &&
+                !SDL_GetAtomicInt(&f->decoding)) {
+                Hd_Load(f, true);
+            }
         }
     }
 }
@@ -620,7 +963,12 @@ static bool Hd_KeepMatch(const Vertex* v, int nv) {
 // v: the vertices of one textured primitive, as Draw_PushPrim wrote them
 static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
     const u16 t = v[0].t;
-    if ((t & TPAGE_NOTEXTURE) || v[0].twin != TWIN_PACK(0xFF, 0xFF, 0, 0)) {
+    const unsigned twin = v[0].twin;
+    // a texture window repeats a power-of-two box: the rect must be it
+    const int wax = twin & 0xFF, way = (twin >> 8) & 0xFF;
+    const bool win = twin != TWIN_PACK(0xFF, 0xFF, 0, 0);
+    if ((t & TPAGE_NOTEXTURE) ||
+        (win && ((wax & (wax + 1)) || (way & (way + 1))))) {
         return NULL;
     }
     const int tpage = t & 0x1FF;
@@ -636,6 +984,12 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
         u1 = MAX(u1, v[i].u);
         v0 = MIN(v0, v[i].v);
         v1 = MAX(v1, v[i].v);
+    }
+    if (win) {
+        u0 = (twin >> 16) & 0xFF;
+        v0 = twin >> 24;
+        u1 = u0 + wax + 1;
+        v1 = v0 + way + 1;
     }
     // the far edge is not sampled; a flat box samples one texel
     if (u1 == u0) {
@@ -657,7 +1011,9 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
         HdRect* r = &hd_rects[ri];
         if (r->bpp != bpp || hx0 < r->x || hx1 >= r->x + r->w || hy0 < r->y ||
             hy1 >= r->y + r->h || r->poisoned ||
-            (hd_on == 2 && !Hd_Allowed(r))) {
+            (win && (hx0 != r->x || hx1 + 1 != r->x + r->w || hy0 != r->y ||
+                     hy1 + 1 != r->y + r->h)) ||
+            (hd_on == 2 && !Hd_Allowed(r) && !r->play)) {
             continue;
         }
         if (r->dirty) {
@@ -681,8 +1037,9 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             fprintf(stderr, "[hd] %s on\n", f->path);
         }
         f->last_use = hd_frame;
-        if (hd_on != 2) {
-            hd_recent = 2; // mode 2 draws at the current resolution
+        hd_draw.over = hd_on == 2 && !r->play;
+        if (!hd_draw.over) {
+            hd_recent = 2; // the overlay (mode 2) keeps the resolution
         }
         const float ox = (float)((r->x - px) * (1 << shift));
         const float oy = (float)(r->y - py);
@@ -701,6 +1058,9 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
         hd_draw.map[1] = oy;
         hd_draw.map[2] = sw;
         hd_draw.map[3] = sh;
+        if (win) {
+            c[0] = -1.0f; // the shader repeats the PNG
+        }
         memcpy(hd_draw.clamp, c, sizeof(c));
         return &hd_draw;
     }

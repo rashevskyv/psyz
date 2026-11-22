@@ -206,8 +206,12 @@ static const char fragment_shader_body[] = {
     // sampled before any texel-dependent branch: mipmaps need derivatives
     "    vec4 hd = vec4(0.0);\n"
     "    if (hdOn == 1) {\n"
-    "        hd = texture(texHd, clamp((hdUV - hdMap.xy) / hdMap.zw,\n"
-    "                                  hdClamp.xy, hdClamp.zw));\n"
+    "        vec2 hp = (hdUV - hdMap.xy) / hdMap.zw;\n"
+    // a texture window: the rect repeats (GL_REPEAT), smooth derivatives
+    "        hd = hdClamp.x < 0.0\n"
+    "                 ? textureGrad(texHd, mod(hdUV - hdMap.xy, hdMap.zw) /\n"
+    "                                  hdMap.zw, dFdx(hp), dFdy(hp))\n"
+    "                 : texture(texHd, clamp(hp, hdClamp.xy, hdClamp.zw));\n"
     "    }\n"
     // Psyz_VideoSetDarken: the target times 1 - red, a smooth darkening
     "    if (vertexColor.a < 0.25) {\n"
@@ -747,6 +751,7 @@ static void ApplyPendingInternalRes(void) {
         scaled_vram_fbo = 0;
     }
     internal_res = n;
+    hd_st.res_changes++;
     BindDrawFbo();
     UpdateScissor();
     INFOF("internal resolution set to %dx (%dx%d)", n, VRAM_W * n, VRAM_H * n);
@@ -1063,6 +1068,7 @@ static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
+    const Uint64 present_t0 = SDL_GetPerformanceCounter();
 
     VideoLayout layout = ResolveVideoLayout();
     const bool native_present =
@@ -1129,9 +1135,12 @@ static void PlatformBackend_Present(void) {
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
+    const Uint64 fin0 = SDL_GetPerformanceCounter();
     glFinish(); // fix: black screen on Windows+Nvidia
     finish_time = SDL_GetPerformanceCounter();
     SDL_GL_SwapWindow(sdl3_window);
+    Hd_StatsFrame(present_t0, last_frame_time, fin0, finish_time,
+                  SDL_GetPerformanceCounter(), internal_res);
 
     // after the swap: the shown frame keeps its canvas, the next frame draws
     // a fresh one at the new resolution (no frame with black side bars)
@@ -1550,12 +1559,19 @@ static void Hd_OverHide(const Vertex* v, int nv) {
 // primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
     const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
+    const Uint64 m0 = hd_stats_on ? SDL_GetPerformanceCounter() : 0;
     const HdDraw* hd = !keep && ((hd_on && hd_count) || hd_dump_dir)
                            ? Hd_MatchPrim(vertex_cur, nv)
                            : NULL;
+    if (hd_stats_on) {
+        hd_st.match_ms +=
+            GetElapsedMicroseconds(m0, SDL_GetPerformanceCounter()) / 1000.0;
+        hd_st.hd_prims += hd != NULL;
+    }
+    hd_frame_prims += hd != NULL;
     // an additive HD primitive leaves the canvas as it is: it hides nothing
     if (hd_over_count &&
-        !(hd && hd_on == 2 && Hd_OverAdditive(vertex_cur))) {
+        !(hd && hd->over && Hd_OverAdditive(vertex_cur))) {
         Hd_OverHide(vertex_cur, nv);
     }
     if (!hd && keep == keep_batch) {
@@ -2182,6 +2198,7 @@ void Draw_FlushBuffer(void) {
     if (VBO == -1) {
         Draw_InitBuffer();
     }
+    hd_st.flushes++;
     // the area is the one of the batch: Draw_SetAreaEnd flushes before
     // updating scissor_rect
     const VideoLayout layout = ResolveVideoLayout();
@@ -2247,14 +2264,14 @@ void Draw_FlushBuffer(void) {
         if (hd_over_count && fb_index >= 0) {
             Hd_OverDropShown(fb_index);
         }
-        if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
+        if (hd_cur && hd_cur->over && fb_index >= 0 && !keep &&
             hd_over_count == HD_OVER_MAX && !hd_over_full_logged) {
             hd_over_full_logged = true;
             INFOF("HD over: more than %d HD primitives in a frame, the rest "
                   "stay at the canvas resolution",
                   HD_OVER_MAX);
         }
-        if (hd_cur && hd_on == 2 && fb_index >= 0 && !keep &&
+        if (hd_cur && hd_cur->over && fb_index >= 0 && !keep &&
             n_vertices <= 4 && n_indices <= 6 &&
             hd_over_count < HD_OVER_MAX) {
             struct HdOver* o = &hd_over[hd_over_count++];
@@ -2300,6 +2317,9 @@ void Draw_FlushBuffer(void) {
     } else if (hd_cur) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, hd_cur->tex);
+        const GLint wrap = hd_cur->clamp[0] < 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
         glActiveTexture(GL_TEXTURE0);
         glUniform4fv(uniform_hd_map, 1, hd_cur->map);
         glUniform4fv(uniform_hd_clamp, 1, hd_cur->clamp);

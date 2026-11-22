@@ -386,6 +386,14 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 int Psyz_HdTexAddDir(const char* dir);
 
 /**
+ * @brief Psyz_HdTexAddDir for gameplay pictures (an experiment)
+ *
+ * The rects of these files match under Psyz_HdTexEnable(2) too, and draw in
+ * the canvas (which then goes to the output resolution), not over it.
+ */
+int Psyz_HdTexAddPlayDir(const char* dir);
+
+/**
  * @brief Size of the HD PNG for a VRAM rect with its current content
  *
  * The rect must be the one in the file name. Any PNG size up to 2048 maps
@@ -413,6 +421,24 @@ void Psyz_HdTexEnable(int on);
  * list (8) is full.
  */
 int Psyz_HdTexAllow(int x, int y, int w, int h, int bpp);
+
+/**
+ * @brief Draw this frame and the next at the output resolution, as a frame
+ * with an HD primitive does in menus: a polygon shows no stairs of a lower
+ * internal resolution. Call it every frame it is needed.
+ */
+void Psyz_HdTexHoldRes(void);
+
+/**
+ * @brief HD statistics: on, every 120 frames a "[hd] stats" line on stderr
+ * (frame, work, GPU wait times; flushes, HD primitives, loads, evictions).
+ */
+void Psyz_HdTexStats(int on);
+
+/**
+ * @brief The HD draws and uploads of the last frame; returns the stats flag.
+ */
+int Psyz_HdTexGetStats(int* draws, int* uploads);
 
 /**
  * @brief Write the sampled VRAM rects as PNG files named by their key
