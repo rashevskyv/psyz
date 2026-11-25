@@ -385,6 +385,24 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
  */
 int Psyz_HdTexAddDir(const char* dir);
 
+/** @brief a picture file whose bytes are already in memory */
+typedef struct {
+    const char* name; /**< file name, the same scheme as in a folder */
+    const void* data;
+    size_t size;
+} PsyzHdMemFile;
+
+/**
+ * @brief Psyz_HdTexAddDir for files linked into the program
+ *
+ * The bytes (PNG or .hdt) are read in place, never copied; they must stay
+ * valid for the whole run. Same order rule: earlier calls win.
+ *
+ * @param label  a name for the log and for the file paths
+ * @return number of files added
+ */
+int Psyz_HdTexAddMem(const char* label, const PsyzHdMemFile* files, int count);
+
 /**
  * @brief Psyz_HdTexAddDir for gameplay pictures (an experiment)
  *

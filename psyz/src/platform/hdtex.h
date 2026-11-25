@@ -50,6 +50,8 @@ typedef struct {
     u32 hash, clut;
     bool has_clut, failed, wide, packed;
     char* path;
+    const u8* mem; // the file bytes when linked in (Psyz_HdTexAddMem)
+    size_t msize;
     GLuint tex;
     int tw, th;
     size_t bytes;
@@ -218,76 +220,111 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
            r->y + r->h <= VRAM_H;
 }
 
+static int hd_dirs;
+
+// one picture into the index; mem NULL: a loose file at label/name.
+// 1 added, 0 skipped (not a picture, or the key is indexed), -1 out of memory
+static int Hd_AddFile(const char* label, const char* name, const u8* mem,
+                      size_t msize) {
+    HdFile f;
+    HdRect r;
+    int ri, i;
+    if (!Hd_ParseName(name, &f, &r)) {
+        return 0;
+    }
+    for (ri = 0; ri < hd_rect_count; ri++) {
+        HdRect* o = &hd_rects[ri];
+        if (o->x == r.x && o->y == r.y && o->w == r.w && o->h == r.h &&
+            o->bpp == r.bpp) {
+            break;
+        }
+    }
+    if (ri == hd_rect_count) {
+        if (hd_rect_count == HD_MAX_RECTS) {
+            fprintf(stderr, "[hd] %s: too many rects\n", name);
+            return 0;
+        }
+        r.dirty = true;
+        hd_rects[hd_rect_count++] = r;
+    }
+    hd_rects[ri].play |= hd_add_play;
+    for (i = 0; i < hd_count; i++) {
+        HdFile* o = &hd_files[i];
+        // the .png and the .hdt of a key in one folder: both, the
+        // .png is the fallback
+        if (o->rect == ri && o->hash == f.hash &&
+            o->has_clut == f.has_clut && o->clut == f.clut &&
+            o->wide == f.wide && (o->dir != hd_dirs || o->packed == f.packed)) {
+            return 0;
+        }
+    }
+    if (hd_count == hd_cap) {
+        int cap = hd_cap ? hd_cap * 2 : 32;
+        HdFile* p = realloc(hd_files, sizeof(*p) * cap);
+        if (!p) {
+            return -1;
+        }
+        hd_files = p;
+        hd_cap = cap;
+    }
+    size_t n = strlen(label) + strlen(name) + 2;
+    f.path = malloc(n);
+    if (!f.path) {
+        return -1;
+    }
+    snprintf(f.path, n, "%s/%s", label, name);
+    f.rect = ri;
+    f.dir = hd_dirs;
+    f.mem = mem;
+    f.msize = msize;
+    hd_files[hd_count++] = f;
+    return 1;
+}
+
 // earlier folders win: a key already indexed is skipped
 int Psyz_HdTexAddDir(const char* dir) {
-    static int dirs;
     DIR* d = opendir(dir);
     struct dirent* e;
     int added = 0, packed = 0;
-    dirs++;
+    hd_dirs++;
     if (!d) {
         fprintf(stderr, "[hd] %s: no folder\n", dir);
         return 0;
     }
     while ((e = readdir(d)) != NULL) {
-        HdFile f;
-        HdRect r;
-        int ri, i;
-        if (!Hd_ParseName(e->d_name, &f, &r)) {
-            continue;
-        }
-        for (ri = 0; ri < hd_rect_count; ri++) {
-            HdRect* o = &hd_rects[ri];
-            if (o->x == r.x && o->y == r.y && o->w == r.w && o->h == r.h &&
-                o->bpp == r.bpp) {
-                break;
-            }
-        }
-        if (ri == hd_rect_count) {
-            if (hd_rect_count == HD_MAX_RECTS) {
-                fprintf(stderr, "[hd] %s: too many rects\n", e->d_name);
-                continue;
-            }
-            r.dirty = true;
-            hd_rects[hd_rect_count++] = r;
-        }
-        hd_rects[ri].play |= hd_add_play;
-        for (i = 0; i < hd_count; i++) {
-            HdFile* o = &hd_files[i];
-            // the .png and the .hdt of a key in one folder: both, the
-            // .png is the fallback
-            if (o->rect == ri && o->hash == f.hash &&
-                o->has_clut == f.has_clut && o->clut == f.clut &&
-                o->wide == f.wide && (o->dir != dirs || o->packed == f.packed)) {
-                break;
-            }
-        }
-        if (i < hd_count) {
-            continue;
-        }
-        if (hd_count == hd_cap) {
-            int cap = hd_cap ? hd_cap * 2 : 32;
-            HdFile* p = realloc(hd_files, sizeof(*p) * cap);
-            if (!p) {
-                break;
-            }
-            hd_files = p;
-            hd_cap = cap;
-        }
-        size_t n = strlen(dir) + strlen(e->d_name) + 2;
-        f.path = malloc(n);
-        if (!f.path) {
+        int ret = Hd_AddFile(dir, e->d_name, NULL, 0);
+        if (ret < 0) {
             break;
         }
-        snprintf(f.path, n, "%s/%s", dir, e->d_name);
-        f.rect = ri;
-        f.dir = dirs;
-        hd_files[hd_count++] = f;
-        added++;
-        packed += f.packed;
+        if (ret) {
+            added++;
+            packed += hd_files[hd_count - 1].packed;
+        }
     }
     closedir(d);
     fprintf(stderr, "[hd] %s: %d files (%d .hdt)\n", dir, added, packed);
+    return added;
+}
+
+// files that are already in memory (linked into the program). The bytes
+// must stay valid for the whole run. Same rules as a folder.
+int Psyz_HdTexAddMem(const char* label, const PsyzHdMemFile* files,
+                     int count) {
+    int added = 0, packed = 0;
+    hd_dirs++;
+    for (int i = 0; i < count; i++) {
+        int ret = Hd_AddFile(label, files[i].name, files[i].data,
+                             files[i].size);
+        if (ret < 0) {
+            break;
+        }
+        if (ret) {
+            added++;
+            packed += hd_files[hd_count - 1].packed;
+        }
+    }
+    fprintf(stderr, "[hd] %s: %d files (%d .hdt) in memory\n", label, added,
+            packed);
     return added;
 }
 
@@ -405,9 +442,10 @@ static size_t Hd_LevelSize(int fmt, int w, int h) {
 
 // .hdt (tools/hdtex_pack.py): "PSYZHDT1", u32 format, u16 w h levels codec,
 // u32 raw and packed size (little endian), the packed levels
-static HdImage* Hd_ReadPacked(const char* path) {
-    size_t n = 0;
-    u8* file = SDL_LoadFile(path, &n);
+static HdImage* Hd_ReadPacked(const char* path, const u8* mem, size_t msize) {
+    size_t n = msize;
+    u8* loaded = mem ? NULL : SDL_LoadFile(path, &n);
+    const u8* file = mem ? mem : loaded;
     HdImage* img = NULL;
     u32 fmt = 0, raw = 0, packed = 0;
     u16 w = 0, h = 0, levels = 0, codec = 0;
@@ -443,16 +481,17 @@ static HdImage* Hd_ReadPacked(const char* path) {
     if (!img) {
         fprintf(stderr, "[hd] %s: not a valid .hdt\n", path);
     }
-    SDL_free(file);
+    SDL_free(loaded);
     return img;
 }
 
 // RGBA32, premultiplied alpha, or the GPU blocks of a .hdt; any thread
 static HdImage* Hd_Decode(const HdFile* f) {
     if (f->packed) {
-        return Hd_ReadPacked(f->path);
+        return Hd_ReadPacked(f->path, f->mem, f->msize);
     }
-    SDL_Surface* s = SDL_LoadPNG(f->path);
+    SDL_IOStream* io = f->mem ? SDL_IOFromConstMem(f->mem, f->msize) : NULL;
+    SDL_Surface* s = io ? SDL_LoadPNG_IO(io, true) : SDL_LoadPNG(f->path);
     SDL_Surface* c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32) : NULL;
     HdImage* img = c ? malloc(sizeof(*img)) : NULL;
     if (s) {
