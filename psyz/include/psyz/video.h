@@ -436,7 +436,7 @@ void Psyz_HdTexEnable(int on);
  * @brief Add a rect (VRAM halfwords and bpp, as in the file name) to the
  * allow-list of Psyz_HdTexEnable(2). The PNGs of the allowed rects are
  * released when none of them was drawn for 600 frames. Returns 0 when the
- * list (8) is full.
+ * list (16) is full.
  */
 int Psyz_HdTexAllow(int x, int y, int w, int h, int bpp);
 

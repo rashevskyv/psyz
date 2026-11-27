@@ -78,7 +78,7 @@ static const HdDraw* hd_cur; // the HD primitive of the next flush
 static int hd_recent;        // frames left in which HD forces AUTO resolution
 static bool hd_res_failed;
 static int hd_on = 1; // Psyz_HdTexEnable: 0 off, 1 all, 2 Psyz_HdTexAllow only
-#define HD_MAX_ALLOW 8
+#define HD_MAX_ALLOW 16
 #define HD_ALLOW_KEEP 600 // frames the allow-listed PNGs stay after the last use
 static struct {
     int x, y, w, h, bpp;
