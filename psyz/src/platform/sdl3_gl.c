@@ -1106,6 +1106,21 @@ static void PlatformBackend_Present(void) {
     WndSize win;
     SDL_GetWindowSizeInPixels(sdl3_window, &win.w, &win.h);
     SDL_Rect dst = FitGameToWindow(game_aspect, win);
+    // Psyz_VideoSetScale(n > 0) without a resolution: the largest integer
+    // scale up to n that fits, so every fb row is whole window rows (and
+    // every column too in PSYZ_ASPECT_SQUARE)
+    if (!layout.native && !debug_show_vram && video_scale > 0 &&
+        display_size.y > 0) {
+        int k = MIN(win.h / display_size.y, video_scale), w = 0;
+        while (k > 0 &&
+               (w = (int)(display_size.y * k * game_aspect + 0.5f)) > win.w) {
+            k--;
+        }
+        if (k > 0) {
+            dst = (SDL_Rect){(win.w - w) / 2, (win.h - display_size.y * k) / 2,
+                             w, display_size.y * k};
+        }
+    }
 
     glViewport(0, 0, win.w, win.h);
     glClearColor(0, 0, 0, 1);
