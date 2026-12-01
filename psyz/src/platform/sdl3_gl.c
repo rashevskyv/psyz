@@ -68,6 +68,46 @@ static void Hd_OverDropShown(int fb) {
     }
     hd_over_count = n;
 }
+
+// Psyz_VideoSetLate: a late pass never reaches VRAM or a canvas. Its
+// batches go to a page that the present draws over the frame and over the
+// hd_over pictures. A page stays for every present of its draw area
+// (VSync(2) presents twice) and goes at the next write into that area.
+#define LATE_PAGES 2
+#define LATE_BATCHES 64
+#define LATE_VERTICES (4 * 16384)
+#define LATE_INDICES (6 * 16384)
+static struct LatePage {
+    SDL_Rect area; // the VRAM draw area of the pass
+    bool shown;
+    int nb, nv, ni;
+    struct LateBatch {
+        int fb; // the canvas, or -1 for a VRAM present
+        SDL_Rect clip; // canvas or VRAM pixels
+        int x, y;      // the draw offset in the same pixels
+        float grid;
+        int v0, nv, i0, ni;
+    } b[LATE_BATCHES];
+    Vertex v[LATE_VERTICES];
+    unsigned short i[LATE_INDICES]; // batch-local
+} late_pages[LATE_PAGES];
+static struct LatePage* late_cur;
+static bool late_full_logged;
+
+static void Late_Reset(struct LatePage* pg) {
+    pg->shown = false;
+    pg->nb = pg->nv = pg->ni = 0;
+}
+
+// a write into r: the shown late pages there go
+static void Late_DropShown(SDL_Rect r) {
+    for (int k = 0; k < LATE_PAGES; k++) {
+        if (late_pages[k].shown &&
+            SDL_HasRectIntersection(&late_pages[k].area, &r)) {
+            Late_Reset(&late_pages[k]);
+        }
+    }
+}
 static bool display_rgb24;
 static GLuint rgb24_texture, rgb24_fbo;
 static bool rgb24_dirty = true;
@@ -1064,6 +1104,7 @@ static bool PrepareRgb24(void) {
 }
 
 static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src);
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
@@ -1138,11 +1179,16 @@ static void PlatformBackend_Present(void) {
             if (hd_over_count) {
                 Hd_DrawOver(fb_index, p, win.h);
             }
+            Late_Draw(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h},
+                      (SDL_Rect){0, 0, canvas_size.w, canvas_size.h});
         }
     } else if (disp_on) {
         glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
                           src.y * n, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (!use_rgb24 && !debug_show_vram) {
+            Late_Draw(-1, dst, src);
+        }
     }
     if (fb_index < 0) {
         hd_over_count = 0;
@@ -1573,6 +1619,10 @@ static void Hd_OverHide(const Vertex* v, int nv) {
 // an HD primitive is a draw call of its own: draw order stays exact;
 // primitives on the kept canvas share a batch of their own
 static void Draw_EnqueuePrim(int nv, int ni) {
+    if (late_cur) {
+        Draw_EnqueueBuffer(nv, ni);
+        return;
+    }
     const bool keep = hd_keep.on && Hd_KeepMatch(vertex_cur, nv);
     const Uint64 m0 = hd_stats_on ? SDL_GetPerformanceCounter() : 0;
     const HdDraw* hd = !keep && ((hd_on && hd_count) || hd_dump_dir)
@@ -1925,6 +1975,7 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     if (!layout.native) {
         LeaveNative();
     }
+    Late_DropShown(area);
     MarkRgb24Dirty(rect->x, rect->y, rect->w, rect->h);
     glClearColor((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, 0.0f);
     glBindFramebuffer(GL_FRAMEBUFFER, vram_fbo);
@@ -1978,6 +2029,7 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
     const SDL_Rect area = {rect->x, rect->y, rect->w, rect->h};
     const SDL_Rect vram = {0, 0, VRAM_W, VRAM_H};
     SDL_Rect clamped;
+    Late_DropShown(area);
     if (!layout.native) {
         LeaveNative();
         if (!SDL_GetRectIntersection(&area, &vram, &clamped) ||
@@ -2208,6 +2260,83 @@ static void DrawIndices(int start, int end) {
                    (const GLvoid*)((uintptr_t)start * sizeof(unsigned short)));
 }
 
+// the triangles in blend runs: a subtract run needs its own equation
+static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
+    int prim_size = 3;
+    int start = 0;
+    while (start < n) {
+        const Vertex* v = &vb[ib[start]];
+        bool need_subtract = is_subtract_abr(v);
+        int end = start + prim_size;
+        while (end < n) {
+            v = &vb[ib[end]];
+            bool next_subtract = is_subtract_abr(v);
+            if (next_subtract != need_subtract) {
+                break;
+            }
+            end += prim_size;
+        }
+        while (need_subtract && start < end) {
+            int group_end = SubtractGroupEndIn(vb, ib, start, end);
+            SetBlendMode(BLEND_SUB);
+            DrawIndices(start, group_end);
+            if (!is_untextured(&vb[ib[start]])) {
+                SetBlendMode(BLEND_SUB_OPAQUE);
+                DrawIndices(start, group_end);
+            }
+            start = group_end;
+        }
+        SetBlendMode(BLEND_ADD);
+        if (start < end) {
+            DrawIndices(start, end);
+            start = end;
+        }
+    }
+}
+
+// a flush in a late pass: the batch goes to the page, in the pixels of the
+// canvas (or of VRAM) that the present maps to the window
+static void Late_Capture(void) {
+    struct LatePage* pg = late_cur;
+    const VideoLayout layout = ResolveVideoLayout();
+    struct LateBatch b = {.fb = -1,
+                          .clip = scissor_rect,
+                          .x = draw_offset.x,
+                          .y = draw_offset.y,
+                          .grid = GetDrawGridXScale(),
+                          .v0 = pg->nv,
+                          .nv = n_vertices,
+                          .i0 = pg->ni,
+                          .ni = n_indices};
+    if (layout.native) {
+        b.fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
+        if (b.fb < 0 || !PrepareCanvas(&layout, b.fb)) {
+            return;
+        }
+        b.clip = MapVramToCanvas(&layout, b.fb, scissor_rect, 1);
+        b.x += canvas_shift[b.fb].x;
+        b.y += canvas_shift[b.fb].y;
+    }
+    if (b.clip.w <= 0 || b.clip.h <= 0) {
+        return;
+    }
+    if (pg->nb == LATE_BATCHES || pg->nv + b.nv > LATE_VERTICES ||
+        pg->ni + b.ni > LATE_INDICES) {
+        if (!late_full_logged) {
+            late_full_logged = true;
+            INFOF("late pass: more than %d batches or %d vertices, the rest "
+                  "is not drawn",
+                  LATE_BATCHES, LATE_VERTICES);
+        }
+        return;
+    }
+    memcpy(&pg->v[b.v0], vertex_buf, sizeof(*vertex_buf) * b.nv);
+    memcpy(&pg->i[b.i0], index_buf, sizeof(*index_buf) * b.ni);
+    pg->nv += b.nv;
+    pg->ni += b.ni;
+    pg->b[pg->nb++] = b;
+}
+
 void Draw_FlushBuffer(void) {
     if (n_vertices == 0) {
         return;
@@ -2215,6 +2344,12 @@ void Draw_FlushBuffer(void) {
     if (VBO == -1) {
         Draw_InitBuffer();
     }
+    if (late_cur) {
+        Late_Capture();
+        Draw_ResetBuffer();
+        return;
+    }
+    Late_DropShown(scissor_rect);
     hd_st.flushes++;
     // the area is the one of the batch: Draw_SetAreaEnd flushes before
     // updating scissor_rect
@@ -2341,36 +2476,7 @@ void Draw_FlushBuffer(void) {
         glUniform4fv(uniform_hd_map, 1, hd_cur->map);
         glUniform4fv(uniform_hd_clamp, 1, hd_cur->clamp);
     }
-    int prim_size = 3;
-    int start = 0;
-    while (start < n_indices) {
-        Vertex* v = &vertex_buf[index_buf[start]];
-        bool need_subtract = is_subtract_abr(v);
-        int end = start + prim_size;
-        while (end < n_indices) {
-            v = &vertex_buf[index_buf[end]];
-            bool next_subtract = is_subtract_abr(v);
-            if (next_subtract != need_subtract) {
-                break;
-            }
-            end += prim_size;
-        }
-        while (need_subtract && start < end) {
-            int group_end = SubtractGroupEnd(start, end);
-            SetBlendMode(BLEND_SUB);
-            DrawIndices(start, group_end);
-            if (!is_untextured(&vertex_buf[index_buf[start]])) {
-                SetBlendMode(BLEND_SUB_OPAQUE);
-                DrawIndices(start, group_end);
-            }
-            start = group_end;
-        }
-        SetBlendMode(BLEND_ADD);
-        if (start < end) {
-            DrawIndices(start, end);
-            start = end;
-        }
-    }
+    DrawRuns(vertex_buf, index_buf, n_indices);
     if (fb_index >= 0) {
         InvalidateCanvas(
             &layout, fb_index, keep ? GetFbRect(fb_index) : scissor_rect);
@@ -2433,4 +2539,104 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glUniform1i(uniform_hd_on, 0);
     glUniform2f(uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
     glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
+}
+
+// the late batches of the presented frame, over it: vp is the GL viewport
+// of the frame in the window, src the canvas pixels (fb >= 0) or the VRAM
+// rect (fb -1) that it shows
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src) {
+    if (VBO == -1 || src.w <= 0 || src.h <= 0) {
+        return;
+    }
+    GLint box[4];
+    glGetIntegerv(GL_SCISSOR_BOX, box);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(vp.x, vp.y, vp.w, vp.h);
+    glUseProgram(shader_program);
+    glBindVertexArray(VAO);
+    glBindBuffer(GL_ARRAY_BUFFER, VBO);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, vram_texture);
+    glUniform1f(uniform_flip_y, -1.0f);
+    glUniform1i(uniform_hd_on, 0);
+    glEnable(GL_SCISSOR_TEST);
+    const float sx = (float)vp.w / (float)src.w;
+    const float sy = (float)vp.h / (float)src.h;
+    for (int k = 0; k < LATE_PAGES; k++) {
+        struct LatePage* pg = &late_pages[k];
+        if (fb < 0 && !SDL_HasRectIntersection(&pg->area, &src)) {
+            continue;
+        }
+        for (int j = 0; j < pg->nb; j++) {
+            const struct LateBatch* b = &pg->b[j];
+            if (b->fb != fb) {
+                continue;
+            }
+            pg->shown = true;
+            // the clip in window pixels; window row 0 is at the bottom
+            const int x0 = vp.x + SDL_lroundf((b->clip.x - src.x) * sx);
+            const int x1 =
+                vp.x + SDL_lroundf((b->clip.x + b->clip.w - src.x) * sx);
+            const int y0 = vp.y + vp.h -
+                           SDL_lroundf((b->clip.y + b->clip.h - src.y) * sy);
+            const int y1 = vp.y + vp.h - SDL_lroundf((b->clip.y - src.y) * sy);
+            if (x1 <= x0 || y1 <= y0) {
+                continue;
+            }
+            glScissor(x0, y0, x1 - x0, y1 - y0);
+            glBufferSubData(GL_ARRAY_BUFFER, 0,
+                            (GLsizeiptr)(sizeof(Vertex) * (size_t)b->nv),
+                            &pg->v[b->v0]);
+            glBufferSubData(
+                GL_ELEMENT_ARRAY_BUFFER, 0,
+                (GLsizeiptr)(sizeof(unsigned short) * (size_t)b->ni),
+                &pg->i[b->i0]);
+            glUniform2f(uniform_draw_offset, (float)(b->x - src.x) / b->grid,
+                        (float)(b->y - src.y));
+            glUniform2f(uniform_half_pixel,
+                        0.5f / ((float)internal_res * b->grid),
+                        0.5f / (float)internal_res);
+            glUniform2f(
+                uniform_target_size, (float)src.w / b->grid, (float)src.h);
+            DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni);
+        }
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glScissor(box[0], box[1], box[2], box[3]);
+    glUniform1f(uniform_flip_y, 1.0f);
+    glUniform2f(uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
+    glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
+}
+
+int Psyz_VideoSetLate(int on) {
+    if (!sdl3_window) {
+        return 0;
+    }
+    // a 64-bit target queues DrawOTag until DrawSync: the work queued
+    // before the switch is drawn before it
+    Psyz_GpuExeque();
+    late_cur = NULL;
+    if (!on) {
+        return 1;
+    }
+    // the page of this draw area, else a free one, else a shown one
+    struct LatePage* pg = NULL;
+    for (int k = 0; !pg && k < LATE_PAGES; k++) {
+        if (SDL_HasRectIntersection(&late_pages[k].area, &scissor_rect)) {
+            pg = &late_pages[k];
+        }
+    }
+    for (int k = 0; !pg && k < LATE_PAGES; k++) {
+        if (!late_pages[k].nb || late_pages[k].shown) {
+            pg = &late_pages[k];
+        }
+    }
+    if (!pg) {
+        pg = &late_pages[0];
+    }
+    Late_Reset(pg);
+    pg->area = scissor_rect;
+    late_cur = pg;
+    return 1;
 }

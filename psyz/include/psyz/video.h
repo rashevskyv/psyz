@@ -492,6 +492,20 @@ int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h);
  */
 int Psyz_VideoSetDarken(int on);
 
+/**
+ * @brief Late pass: primitives drawn over the presented frame only
+ *
+ * While on, primitives never reach VRAM or the wide canvas. The present
+ * draws them over the frame of their draw area, after the HD pictures, so
+ * nothing covers them. They stay for every present of that area and go at
+ * the next write into it. Use it for a port overlay drawn after the game
+ * ordering table. It draws the queued GPU work first (Psyz_GpuExeque), so
+ * the switch keeps its place between two DrawOTag calls (sdl3_gl only).
+ *
+ * @return 1; 0 without a window, nothing changes then
+ */
+int Psyz_VideoSetLate(int on);
+
 #ifdef __cplusplus
 }
 #endif

@@ -135,17 +135,18 @@ typedef enum {
 } BlendMode;
 
 static inline bool is_untextured(const Vertex* v) { return v->t & 0x8000; }
-static int SubtractGroupEnd(int start, int run_end) {
-    bool untextured = is_untextured(&vertex_buf[index_buf[start]]);
+static int SubtractGroupEndIn(const Vertex* vb, const unsigned short* ib,
+                              int start, int run_end) {
+    bool untextured = is_untextured(&vb[ib[start]]);
     int end = start + 3;
     while (end < run_end) {
-        if (is_untextured(&vertex_buf[index_buf[end]]) != untextured) {
+        if (is_untextured(&vb[ib[end]]) != untextured) {
             break;
         }
         if (!untextured) {
             bool shared = false;
             for (int i = 0; i < 9; i++) {
-                shared |= index_buf[end + i / 3] == index_buf[end - 3 + i % 3];
+                shared |= ib[end + i / 3] == ib[end - 3 + i % 3];
             }
             if (!shared) {
                 break;
@@ -154,6 +155,9 @@ static int SubtractGroupEnd(int start, int run_end) {
         end += 3;
     }
     return end;
+}
+static inline int SubtractGroupEnd(int start, int run_end) {
+    return SubtractGroupEndIn(vertex_buf, index_buf, start, run_end);
 }
 
 void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
