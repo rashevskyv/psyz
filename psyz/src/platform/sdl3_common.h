@@ -68,6 +68,7 @@ static bool is_fullscreen = false;
 static int pending_fullscreen = -1; // Psyz_VideoSetFullscreen before the show
 #endif
 static bool present_linear = false; // Psyz_VideoSetLinearPresent
+static bool skip_present = false;   // Psyz_VideoSkipPresent
 
 #ifdef __SWITCH__
 // The window is the whole screen: 1280x720 handheld, 1920x1080 docked.
@@ -210,6 +211,8 @@ int Psyz_VideoSetAspectMode(PsyzAspectMode mode) {
 PsyzAspectMode Psyz_VideoGetAspectMode(void) { return aspect_mode; }
 
 void Psyz_VideoSetLinearPresent(int on) { present_linear = on != 0; }
+
+void Psyz_VideoSkipPresent(int on) { skip_present = on != 0; }
 
 static Uint32 last_vsync_us = 0; // time of the last blocking Psyz_VideoVSync
 
@@ -806,7 +809,9 @@ int Psyz_VideoVSync(int mode) {
     now_us = (Uint32)(SDL_GetTicksNS() / 1000);
     ret = (unsigned short)((now_us - last_vsync_us) >> 6);
     if (mode == 0 || mode > 1) {
-        PlatformBackend_Present();
+        if (!skip_present) {
+            PlatformBackend_Present();
+        }
         PollEvents();
         WaitForNextFrame(mode > 1 ? mode : 1);
         last_vsync_us = (Uint32)(SDL_GetTicksNS() / 1000);
