@@ -173,6 +173,16 @@ int Psyz_VideoSetAspectMode(PsyzAspectMode mode);
 void Psyz_VideoSetLinearPresent(int on);
 
 /**
+ * @brief Keep the shown frame: VSync(0) does not present while this is on
+ *
+ * For a game that runs many frames of logic in a row with nothing to show
+ * (a state rewind that replays input). Events are still polled.
+ *
+ * @param on non-zero to skip the present, zero to present (the default)
+ */
+void Psyz_VideoSkipPresent(int on);
+
+/**
  * @brief Enter or leave borderless desktop fullscreen
  *
  * Before the window is shown the value waits and is applied on the show.
