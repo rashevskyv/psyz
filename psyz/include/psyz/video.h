@@ -516,6 +516,20 @@ int Psyz_VideoSetDarken(int on);
  */
 int Psyz_VideoSetLate(int on);
 
+/**
+ * @brief Late pass in display space: an overlay at a fixed screen layout
+ *
+ * Call it after Psyz_VideoSetLate(1). The primitives after it are in units
+ * of scale display pixels, unit (0, 0) at display pixel (x, y), whatever
+ * the frame, its canvas, its scale or the internal resolution. The present
+ * draws them over the whole display (the window, or the fit of a simulated
+ * display in it), with no clip. Coordinates stay signed 11-bit.
+ * Psyz_VideoSetLate ends it (sdl3_gl only).
+ *
+ * @return 1; 0 outside a late pass, nothing changes then
+ */
+int Psyz_VideoSetLateScreen(int scale, int x, int y);
+
 #ifdef __cplusplus
 }
 #endif

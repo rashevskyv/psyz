@@ -86,12 +86,14 @@ static struct LatePage {
         SDL_Rect clip; // canvas or VRAM pixels
         int x, y;      // the draw offset in the same pixels
         float grid;
+        int scale; // > 0: a screen batch, x, y its origin in display pixels
         int v0, nv, i0, ni;
     } b[LATE_BATCHES];
     Vertex v[LATE_VERTICES];
     unsigned short i[LATE_INDICES]; // batch-local
 } late_pages[LATE_PAGES];
 static struct LatePage* late_cur;
+static int late_scale, late_x, late_y; // Psyz_VideoSetLateScreen
 static bool late_full_logged;
 
 static void Late_Reset(struct LatePage* pg) {
@@ -1104,7 +1106,7 @@ static bool PrepareRgb24(void) {
 }
 
 static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
-static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src);
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h);
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
@@ -1180,14 +1182,15 @@ static void PlatformBackend_Present(void) {
                 Hd_DrawOver(fb_index, p, win.h);
             }
             Late_Draw(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h},
-                      (SDL_Rect){0, 0, canvas_size.w, canvas_size.h});
+                      (SDL_Rect){0, 0, canvas_size.w, canvas_size.h}, win.w,
+                      win.h);
         }
     } else if (disp_on) {
         glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
                           src.y * n, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         if (!use_rgb24 && !debug_show_vram) {
-            Late_Draw(-1, dst, src);
+            Late_Draw(-1, dst, src, win.w, win.h);
         }
     }
     if (fb_index < 0) {
@@ -2308,7 +2311,15 @@ static void Late_Capture(void) {
                           .nv = n_vertices,
                           .i0 = pg->ni,
                           .ni = n_indices};
-    if (layout.native) {
+    if (late_scale > 0) { // no canvas, no clip: drawn over the display
+        b.scale = late_scale;
+        b.x = late_x;
+        b.y = late_y;
+        b.grid = 1;
+        if (layout.native) {
+            b.fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
+        }
+    } else if (layout.native) {
         b.fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
         if (b.fb < 0 || !PrepareCanvas(&layout, b.fb)) {
             return;
@@ -2543,10 +2554,19 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
 
 // the late batches of the presented frame, over it: vp is the GL viewport
 // of the frame in the window, src the canvas pixels (fb >= 0) or the VRAM
-// rect (fb -1) that it shows
-static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src) {
+// rect (fb -1) that it shows. A screen batch (Psyz_VideoSetLateScreen) is
+// drawn over the whole display instead: the window, or the fit of a
+// simulated display in it.
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h) {
     if (VBO == -1 || src.w <= 0 || src.h <= 0) {
         return;
+    }
+    const PsyzSize disp = Sdl3Common_DisplaySize();
+    SDL_Rect scr = {0, 0, win_w, win_h};
+    if (simulated_display.w > 0 && simulated_display.h > 0) {
+        PsyzRect fit = VideoLayout_Present(
+            (PsyzSize){win_w, win_h}, simulated_display, simulated_display);
+        scr = (SDL_Rect){fit.sx, win_h - fit.ey, fit.ex - fit.sx, fit.ey - fit.sy};
     }
     GLint box[4];
     glGetIntegerv(GL_SCISSOR_BOX, box);
@@ -2574,17 +2594,40 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src) {
                 continue;
             }
             pg->shown = true;
-            // the clip in window pixels; window row 0 is at the bottom
-            const int x0 = vp.x + SDL_lroundf((b->clip.x - src.x) * sx);
-            const int x1 =
-                vp.x + SDL_lroundf((b->clip.x + b->clip.w - src.x) * sx);
-            const int y0 = vp.y + vp.h -
-                           SDL_lroundf((b->clip.y + b->clip.h - src.y) * sy);
-            const int y1 = vp.y + vp.h - SDL_lroundf((b->clip.y - src.y) * sy);
-            if (x1 <= x0 || y1 <= y0) {
-                continue;
+            if (b->scale > 0) { // units of scale display pixels
+                const float s = (float)b->scale;
+                if (disp.w <= 0 || disp.h <= 0) {
+                    continue;
+                }
+                glViewport(scr.x, scr.y, scr.w, scr.h);
+                glScissor(scr.x, scr.y, scr.w, scr.h);
+                glUniform2f(uniform_draw_offset, b->x / s, b->y / s);
+                glUniform2f(uniform_half_pixel, 0, 0);
+                glUniform2f(uniform_target_size, disp.w / s, disp.h / s);
+            } else {
+                // the clip in window pixels; window row 0 is at the bottom
+                const int x0 = vp.x + SDL_lroundf((b->clip.x - src.x) * sx);
+                const int x1 =
+                    vp.x + SDL_lroundf((b->clip.x + b->clip.w - src.x) * sx);
+                const int y0 =
+                    vp.y + vp.h -
+                    SDL_lroundf((b->clip.y + b->clip.h - src.y) * sy);
+                const int y1 =
+                    vp.y + vp.h - SDL_lroundf((b->clip.y - src.y) * sy);
+                if (x1 <= x0 || y1 <= y0) {
+                    continue;
+                }
+                glViewport(vp.x, vp.y, vp.w, vp.h);
+                glScissor(x0, y0, x1 - x0, y1 - y0);
+                glUniform2f(uniform_draw_offset,
+                            (float)(b->x - src.x) / b->grid,
+                            (float)(b->y - src.y));
+                glUniform2f(uniform_half_pixel,
+                            0.5f / ((float)internal_res * b->grid),
+                            0.5f / (float)internal_res);
+                glUniform2f(uniform_target_size, (float)src.w / b->grid,
+                            (float)src.h);
             }
-            glScissor(x0, y0, x1 - x0, y1 - y0);
             glBufferSubData(GL_ARRAY_BUFFER, 0,
                             (GLsizeiptr)(sizeof(Vertex) * (size_t)b->nv),
                             &pg->v[b->v0]);
@@ -2592,16 +2635,10 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src) {
                 GL_ELEMENT_ARRAY_BUFFER, 0,
                 (GLsizeiptr)(sizeof(unsigned short) * (size_t)b->ni),
                 &pg->i[b->i0]);
-            glUniform2f(uniform_draw_offset, (float)(b->x - src.x) / b->grid,
-                        (float)(b->y - src.y));
-            glUniform2f(uniform_half_pixel,
-                        0.5f / ((float)internal_res * b->grid),
-                        0.5f / (float)internal_res);
-            glUniform2f(
-                uniform_target_size, (float)src.w / b->grid, (float)src.h);
             DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni);
         }
     }
+    glViewport(vp.x, vp.y, vp.w, vp.h);
     glDisable(GL_SCISSOR_TEST);
     glScissor(box[0], box[1], box[2], box[3]);
     glUniform1f(uniform_flip_y, 1.0f);
@@ -2617,6 +2654,7 @@ int Psyz_VideoSetLate(int on) {
     // before the switch is drawn before it
     Psyz_GpuExeque();
     late_cur = NULL;
+    late_scale = 0;
     if (!on) {
         return 1;
     }
@@ -2638,5 +2676,16 @@ int Psyz_VideoSetLate(int on) {
     Late_Reset(pg);
     pg->area = scissor_rect;
     late_cur = pg;
+    return 1;
+}
+
+int Psyz_VideoSetLateScreen(int scale, int x, int y) {
+    if (!late_cur) {
+        return 0;
+    }
+    Psyz_GpuExeque(); // the batches before keep their own space
+    late_scale = scale > 0 ? scale : 0;
+    late_x = x;
+    late_y = y;
     return 1;
 }
