@@ -523,7 +523,8 @@ int Psyz_VideoSetLate(int on);
  * of scale display pixels, unit (0, 0) at display pixel (x, y), whatever
  * the frame, its canvas, its scale or the internal resolution. The present
  * draws them over the whole display (the window, or the fit of a simulated
- * display in it), with no clip. Coordinates stay signed 11-bit.
+ * display in it), with no clip. The latest screen pass replaces the
+ * previous one, even when empty. Coordinates stay signed 11-bit.
  * Psyz_VideoSetLate ends it (sdl3_gl only).
  *
  * @return 1; 0 outside a late pass, nothing changes then

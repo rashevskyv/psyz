@@ -93,6 +93,7 @@ static struct LatePage {
     unsigned short i[LATE_INDICES]; // batch-local
 } late_pages[LATE_PAGES];
 static struct LatePage* late_cur;
+static struct LatePage* late_screen; // the most recently submitted overlay
 static int late_scale, late_x, late_y; // Psyz_VideoSetLateScreen
 static bool late_full_logged;
 
@@ -1106,7 +1107,8 @@ static bool PrepareRgb24(void) {
 }
 
 static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
-static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h);
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen);
+static void Late_DrawScreen(int win_w, int win_h);
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
@@ -1182,20 +1184,20 @@ static void PlatformBackend_Present(void) {
                 Hd_DrawOver(fb_index, p, win.h);
             }
             Late_Draw(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h},
-                      (SDL_Rect){0, 0, canvas_size.w, canvas_size.h}, win.w,
-                      win.h);
+                      (SDL_Rect){0, 0, canvas_size.w, canvas_size.h}, false);
         }
     } else if (disp_on) {
         glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
                           src.y * n, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         if (!use_rgb24 && !debug_show_vram) {
-            Late_Draw(-1, dst, src, win.w, win.h);
+            Late_Draw(-1, dst, src, false);
         }
     }
     if (fb_index < 0) {
         hd_over_count = 0;
     }
+    Late_DrawScreen(win.w, win.h);
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
@@ -2316,9 +2318,6 @@ static void Late_Capture(void) {
         b.x = late_x;
         b.y = late_y;
         b.grid = 1;
-        if (layout.native) {
-            b.fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
-        }
     } else if (layout.native) {
         b.fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
         if (b.fb < 0 || !PrepareCanvas(&layout, b.fb)) {
@@ -2328,7 +2327,7 @@ static void Late_Capture(void) {
         b.x += canvas_shift[b.fb].x;
         b.y += canvas_shift[b.fb].y;
     }
-    if (b.clip.w <= 0 || b.clip.h <= 0) {
+    if (!b.scale && (b.clip.w <= 0 || b.clip.h <= 0)) {
         return;
     }
     if (pg->nb == LATE_BATCHES || pg->nv + b.nv > LATE_VERTICES ||
@@ -2552,21 +2551,10 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
 }
 
-// the late batches of the presented frame, over it: vp is the GL viewport
-// of the frame in the window, src the canvas pixels (fb >= 0) or the VRAM
-// rect (fb -1) that it shows. A screen batch (Psyz_VideoSetLateScreen) is
-// drawn over the whole display instead: the window, or the fit of a
-// simulated display in it.
-static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h) {
-    if (VBO == -1 || src.w <= 0 || src.h <= 0) {
+// src describes the display for screen batches, otherwise the canvas or VRAM.
+static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
+    if (VBO == -1 || src.w <= 0 || src.h <= 0 || vp.w <= 0 || vp.h <= 0) {
         return;
-    }
-    const PsyzSize disp = Sdl3Common_DisplaySize();
-    SDL_Rect scr = {0, 0, win_w, win_h};
-    if (simulated_display.w > 0 && simulated_display.h > 0) {
-        PsyzRect fit = VideoLayout_Present(
-            (PsyzSize){win_w, win_h}, simulated_display, simulated_display);
-        scr = (SDL_Rect){fit.sx, win_h - fit.ey, fit.ex - fit.sx, fit.ey - fit.sy};
     }
     GLint box[4];
     glGetIntegerv(GL_SCISSOR_BOX, box);
@@ -2585,25 +2573,22 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h) {
     const float sy = (float)vp.h / (float)src.h;
     for (int k = 0; k < LATE_PAGES; k++) {
         struct LatePage* pg = &late_pages[k];
-        if (fb < 0 && !SDL_HasRectIntersection(&pg->area, &src)) {
+        if (screen ? pg != late_screen
+                   : fb < 0 && !SDL_HasRectIntersection(&pg->area, &src)) {
             continue;
         }
         for (int j = 0; j < pg->nb; j++) {
             const struct LateBatch* b = &pg->b[j];
-            if (b->fb != fb) {
+            if ((b->scale > 0) != screen || (!screen && b->fb != fb)) {
                 continue;
             }
             pg->shown = true;
             if (b->scale > 0) { // units of scale display pixels
                 const float s = (float)b->scale;
-                if (disp.w <= 0 || disp.h <= 0) {
-                    continue;
-                }
-                glViewport(scr.x, scr.y, scr.w, scr.h);
-                glScissor(scr.x, scr.y, scr.w, scr.h);
+                glScissor(vp.x, vp.y, vp.w, vp.h);
                 glUniform2f(uniform_draw_offset, b->x / s, b->y / s);
                 glUniform2f(uniform_half_pixel, 0, 0);
-                glUniform2f(uniform_target_size, disp.w / s, disp.h / s);
+                glUniform2f(uniform_target_size, src.w / s, src.h / s);
             } else {
                 // the clip in window pixels; window row 0 is at the bottom
                 const int x0 = vp.x + SDL_lroundf((b->clip.x - src.x) * sx);
@@ -2646,6 +2631,20 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, int win_w, int win_h) {
     glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
 }
 
+static void Late_DrawScreen(int win_w, int win_h) {
+    if (!late_screen || !late_screen->nb) {
+        return;
+    }
+    const PsyzSize disp = Sdl3Common_DisplaySize();
+    SDL_Rect vp = {0, 0, win_w, win_h};
+    if (simulated_display.w > 0 && simulated_display.h > 0) {
+        PsyzRect fit = VideoLayout_Present(
+            (PsyzSize){win_w, win_h}, simulated_display, simulated_display);
+        vp = (SDL_Rect){fit.sx, win_h - fit.ey, fit.ex - fit.sx, fit.ey - fit.sy};
+    }
+    Late_Draw(-1, vp, (SDL_Rect){0, 0, disp.w, disp.h}, true);
+}
+
 int Psyz_VideoSetLate(int on) {
     if (!sdl3_window) {
         return 0;
@@ -2685,6 +2684,9 @@ int Psyz_VideoSetLateScreen(int scale, int x, int y) {
     }
     Psyz_GpuExeque(); // the batches before keep their own space
     late_scale = scale > 0 ? scale : 0;
+    if (late_scale) {
+        late_screen = late_cur;
+    }
     late_x = x;
     late_y = y;
     return 1;
