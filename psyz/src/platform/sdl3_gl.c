@@ -211,14 +211,16 @@ static const char fragment_shader_body[] = {
     "flat in ivec2 pageBase;\n"
     "flat in uvec4 texWindow;\n"
     "uniform sampler2D texVram;\n"
+    "uniform vec2 subGrid;\n" // target pixels per PS1 pixel, 1 = no snap
     "in vec2 hdUV;\n"
     "uniform sampler2D texHd;\n" // the PNG of an HD primitive, unit 1
     "uniform int hdOn;\n" // 1: HD primitive, 2: 16-bit texels from texHd
     "uniform vec4 hdMap;\n"   // HD rect origin and size, in page texels
     "uniform vec4 hdClamp;\n" // primitive UV box, in PNG coordinates
     "\n"
+    "vec2 psxUV;\n"
     "uvec2 resolveTexel() {\n"
-    "    vec2 uv = rawUV + 1.0 / 512.0;\n"
+    "    vec2 uv = psxUV + 1.0 / 512.0;\n"
     "    uvec2 texel = uvec2(clamp(floor(uv), vec2(0.0), vec2(255.0)));\n"
     "    return (texel & texWindow.xy) | texWindow.zw;\n"
     "}\n"
@@ -246,6 +248,14 @@ static const char fragment_shader_body[] = {
     "}\n"
     "\n"
     "void main() {\n"
+    // A PS1 pixel samples its UV at its own corner. A flipped quad (UV
+    // falling to the right or down) is on a texel edge there: 1x takes the
+    // texel above it, the other sub-pixels of a higher internal resolution
+    // took the one below, so flipped sprites moved by (n-1)/n pixel. The
+    // sub-pixels step back up to the texel of the PS1 pixel corner.
+    "    vec2 sub = mod(floor(gl_FragCoord.xy), subGrid);\n"
+    "    vec2 ddx = dFdx(rawUV), ddy = dFdy(rawUV);\n"
+    "    psxUV = rawUV + sub.x * (abs(ddx) - ddx) + sub.y * (abs(ddy) - ddy);\n"
     // sampled before any texel-dependent branch: mipmaps need derivatives
     "    vec4 hd = vec4(0.0);\n"
     "    if (hdOn == 1) {\n"
@@ -361,6 +371,7 @@ static GLint uniform_resolution = 0;
 static GLint uniform_tex_vram = 0;
 static GLint uniform_draw_offset = 0;
 static GLint uniform_half_pixel = 0;
+static GLint uniform_sub_grid = 0;
 static GLint uniform_target_size = 0;
 static GLint uniform_hd_on = -1, uniform_hd_map = -1, uniform_hd_clamp = -1;
 static GLint uniform_flip_y = -1;
@@ -565,6 +576,8 @@ bool InitPlatform(void) {
     uniform_tex_vram = glGetUniformLocation(shader_program, "texVram");
     uniform_draw_offset = glGetUniformLocation(shader_program, "drawOffset");
     uniform_half_pixel = glGetUniformLocation(shader_program, "halfPixel");
+    uniform_sub_grid = glGetUniformLocation(shader_program, "subGrid");
+    glUniform2f(uniform_sub_grid, 1.0f, 1.0f);
     uniform_target_size = glGetUniformLocation(shader_program, "targetSize");
     uniform_hd_on = glGetUniformLocation(shader_program, "hdOn");
     uniform_hd_map = glGetUniformLocation(shader_program, "hdMap");
@@ -2450,6 +2463,10 @@ void Draw_FlushBuffer(void) {
         glUniform2f(uniform_half_pixel,
                     keep ? 0.0f : 0.5f / (render_scale * grid_scale_x),
                     keep ? 0.0f : 0.5f / render_scale);
+        // a squeezed grid does not put PS1 pixels on whole target pixels
+        glUniform2f(uniform_sub_grid,
+                    keep || grid_scale_x != 1.0f ? 1.0f : render_scale,
+                    keep ? 1.0f : render_scale);
         glUniform2f(uniform_draw_offset, (float)offset.x / grid_scale_x,
                     (float)offset.y);
         glUniform2f(uniform_target_size, (float)ndc_size.w / grid_scale_x,
@@ -2553,6 +2570,7 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, vram_texture);
     glUniform1f(uniform_flip_y, -1.0f);
+    glUniform2f(uniform_sub_grid, 1.0f, 1.0f); // window pixels: no PS1 grid
     glUniform1i(uniform_hd_on, 1);
     SetBlendMode(BLEND_ADD);
     for (int i = 0; i < hd_over_count; i++) {
@@ -2598,6 +2616,7 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, vram_texture);
     glUniform1f(uniform_flip_y, -1.0f);
+    glUniform2f(uniform_sub_grid, 1.0f, 1.0f); // window pixels: no PS1 grid
     glUniform1i(uniform_hd_on, 0);
     glEnable(GL_SCISSOR_TEST);
     const float sx = (float)vp.w / (float)src.w;
