@@ -43,13 +43,19 @@ static int ThreadEntry(SceSize args, void* argp) {
     return 0;
 }
 
-int Psyz_OsThreadStart(void (*fn)(void), const char* name) {
+void* Psyz_OsThreadStart(void (*fn)(void), const char* name) {
     SceUID thid = sceKernelCreateThread(
         name, ThreadEntry, IRQ_THREAD_PRIORITY, 0x4000, 0, NULL);
     if (thid < 0) {
         WARNF("cannot start thread %s: %08x", name, thid);
-        return -1;
+        return NULL;
     }
     sceKernelStartThread(thid, sizeof(fn), &fn);
-    return 0;
+    return (void*)(intptr_t)thid;
+}
+
+void Psyz_OsThreadJoin(void* thread) {
+    SceUID thid = (SceUID)(intptr_t)thread;
+    sceKernelWaitThreadEnd(thid, NULL);
+    sceKernelDeleteThread(thid);
 }

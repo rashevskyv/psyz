@@ -38,12 +38,14 @@ static int SDLCALL ThreadEntry(void* fn) {
     return 0;
 }
 
-int Psyz_OsThreadStart(void (*fn)(void), const char* name) {
+void* Psyz_OsThreadStart(void (*fn)(void), const char* name) {
     SDL_Thread* thread = SDL_CreateThread(ThreadEntry, name, (void*)fn);
     if (!thread) {
         WARNF("cannot start thread %s: %s", name, SDL_GetError());
-        return -1;
     }
-    SDL_DetachThread(thread);
-    return 0;
+    return thread;
+}
+
+void Psyz_OsThreadJoin(void* thread) {
+    SDL_WaitThread((SDL_Thread*)thread, NULL);
 }

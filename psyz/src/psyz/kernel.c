@@ -102,6 +102,8 @@ static int in_interrupt;
 static void* bell_events;
 static void* bell_irq;
 static int irq_thread_state; // 0: not started, 1: running, -1: polled
+static void* irq_thread;
+static AtomicWord irq_stop;
 
 static unsigned irq_mask = 1u << IRQ_VBLANK;
 static unsigned irq_latched;
@@ -553,7 +555,7 @@ static int ServiceTimers(uint32_t* deadline_us) {
 }
 
 static void IrqThread(void) {
-    for (;;) {
+    while (!AtomicLoad(&irq_stop)) {
         uint32_t deadline;
         if (!ServiceTimers(&deadline)) {
             Psyz_OsBellWait(bell_irq, PSYZ_OS_FOREVER);
@@ -571,7 +573,27 @@ static void StartIrqThread(void) {
         return;
     }
     KernelInit();
-    irq_thread_state = Psyz_OsThreadStart(IrqThread, "psyz_irq") ? -1 : 1;
+    irq_thread = Psyz_OsThreadStart(IrqThread, "psyz_irq");
+    irq_thread_state = irq_thread ? 1 : -1;
+}
+
+// Platform shutdown: the interrupt thread returns and is joined, so no
+// thread of the game outlives it (a Switch NRO returns into hbloader).
+// Later timers are polled. Safe to call twice. 1 if it joined the thread.
+int Psyz_KernelShutdown(void) {
+    if (irq_thread_state != 1) {
+        return 0;
+    }
+    if (OwnsKernel()) { // the thread would wait for this lock forever
+        lock_depth = 1;
+        KernelUnlock();
+    }
+    AtomicStore(&irq_stop, 1);
+    Psyz_OsBellRing(bell_irq);
+    Psyz_OsThreadJoin(irq_thread);
+    irq_thread = NULL;
+    irq_thread_state = -1;
+    return 1;
 }
 
 void Psyz_KernelPoll(void) {

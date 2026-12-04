@@ -517,11 +517,23 @@ static HdImage* Hd_Decode(const HdFile* f) {
     return img;
 }
 
+static SDL_AtomicInt hd_decoders; // detached decode threads still running
+
 static int SDLCALL Hd_DecodeThread(void* p) {
     HdFile* f = p;
     f->decoded = Hd_Decode(f);
     SDL_SetAtomicInt(&f->decoding, 2);
+    SDL_AddAtomicInt(&hd_decoders, -1);
     return 0;
+}
+
+// Platform shutdown: waits for the decodes in flight.
+// ponytail: a drain, not a join; the thread still runs its last return after
+// the count drops. Keep the SDL_Thread handles if that window ever matters.
+static void Hd_WaitDecoders(void) {
+    while (SDL_GetAtomicInt(&hd_decoders) > 0) {
+        SDL_Delay(1);
+    }
 }
 
 // S3TC (BC1, BC3) on this GPU; checked on the GL thread at the first load
@@ -562,11 +574,13 @@ static bool Hd_Load(HdFile* f, bool async) {
         SDL_SetAtomicInt(&f->decoding, 0);
     } else if (async) {
         SDL_SetAtomicInt(&f->decoding, 1);
+        SDL_AddAtomicInt(&hd_decoders, 1);
         SDL_Thread* t = SDL_CreateThread(Hd_DecodeThread, "hd", f);
         if (t) {
             SDL_DetachThread(t);
             return false;
         }
+        SDL_AddAtomicInt(&hd_decoders, -1);
         SDL_SetAtomicInt(&f->decoding, 0);
         c = Hd_Decode(f);
     } else {

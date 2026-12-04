@@ -679,6 +679,9 @@ static void Sdl3Common_TimingInit(void) {
 }
 
 static void Sdl3Common_Shutdown(void) {
+    if (Psyz_KernelShutdown()) {
+        fprintf(stderr, "[exit] psyz_irq thread joined\n");
+    }
     if (app_event_watch_installed) {
         SDL_RemoveEventWatch(Sdl3Common_AppEventWatch, NULL);
         app_event_watch_installed = false;

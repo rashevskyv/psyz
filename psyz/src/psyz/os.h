@@ -23,8 +23,11 @@ void* Psyz_OsBellCreate(void);
 void Psyz_OsBellRing(void* bell);
 void Psyz_OsBellWait(void* bell, uint32_t timeout_us);
 
-// Starts a detached thread that runs above the game's own priority.
-// Returns 0 on success, -1 when the host cannot run threads.
-int Psyz_OsThreadStart(void (*fn)(void), const char* name);
+// Starts a thread that runs above the game's own priority. Returns its
+// handle for Psyz_OsThreadJoin, NULL when the host cannot run threads.
+void* Psyz_OsThreadStart(void (*fn)(void), const char* name);
+
+// Waits until the thread's function returns, then frees the handle.
+void Psyz_OsThreadJoin(void* thread);
 
 #endif
