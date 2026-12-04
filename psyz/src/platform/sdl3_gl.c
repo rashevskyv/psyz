@@ -162,7 +162,7 @@ static const char vertex_shader_body[] = {
     // select the right texture coords based on the tpage
     "    clut = uint(tex.z);\n"
     "    uint texWord = uint(tex.w);\n"
-    "    tpage = texWord & 0x1FFu;\n"
+    "    tpage = texWord & 0x21FFu;\n" // 0x2000: a polygon
     "    dither = (texWord & 0x4000u) != 0u ? 1u : 0u;\n"
     "    rawUV = tex.xy + shift - halfPixel;\n"
     "    hdUV = tex.xy;\n"
@@ -248,15 +248,21 @@ static const char fragment_shader_body[] = {
     "}\n"
     "\n"
     "void main() {\n"
-    // A PS1 pixel samples its UV at its own corner. A flipped quad (UV
+    // A PS1 pixel samples its UV at its own corner. A mirrored polygon (UV
     // falling to the right or down) is on a texel edge there: 1x takes the
     // texel above it, the other sub-pixels of a higher internal resolution
     // took the one below, so flipped sprites moved by (n-1)/n pixel. A
-    // falling UV moves up by n-1 sub-pixel steps: the texel of each PS1
-    // pixel corner fills the whole PS1 pixel again, in the same order.
+    // falling UV of a pure mirror (no change on the other axis) moves up by
+    // n-1 sub-pixel steps, less than one texel: each PS1 pixel corner texel
+    // fills its PS1 pixel again. Rotated polygons and SPRT keep their UVs.
     "    vec2 ddx = dFdx(rawUV), ddy = dFdy(rawUV);\n"
-    "    psxUV = rawUV + (subGrid.x - 1.0) * max(-ddx, 0.0) +\n"
-    "            (subGrid.y - 1.0) * max(-ddy, 0.0);\n"
+    "    vec2 mx = max(-ddx, 0.0), my = max(-ddy, 0.0);\n"
+    "    vec2 sx = step(abs(ddy), abs(ddx) / 256.0) *\n"
+    "              max(min((subGrid.x - 1.0) * mx, 1.0 - mx), 0.0);\n"
+    "    vec2 sy = step(abs(ddx), abs(ddy) / 256.0) *\n"
+    "              max(min((subGrid.y - 1.0) * my, 1.0 - my), 0.0);\n"
+    "    bool polygon = (tpage & 0x2000u) != 0u;\n"
+    "    psxUV = rawUV + (polygon ? sx + sy : vec2(0.0));\n"
     // sampled before any texel-dependent branch: mipmaps need derivatives
     "    vec4 hd = vec4(0.0);\n"
     "    if (hdOn == 1) {\n"
