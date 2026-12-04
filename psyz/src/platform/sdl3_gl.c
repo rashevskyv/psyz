@@ -1109,6 +1109,17 @@ static bool PrepareRgb24(void) {
 static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
 static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen);
 static void Late_DrawScreen(int win_w, int win_h);
+
+// Psyz_VideoSkipPresent: count the hd_over entries as shown, as a present
+// would. Unshown entries are never dropped: over a long replay they filled
+// hd_over, the later HD primitives went to the canvas resolution, and the
+// first real present drew the stale ones.
+static void PlatformBackend_SkipPresent(void) {
+    for (int i = 0; i < hd_over_count; i++) {
+        hd_over[i].shown = true;
+    }
+}
+
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;

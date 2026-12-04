@@ -39,6 +39,7 @@
 // hooks the including renderer backend must implement
 static bool PlatformBackend_SetDriverVsync(bool enable);
 static void PlatformBackend_Present(void);
+static void PlatformBackend_SkipPresent(void); // a VSync with no present
 static void QuitPlatform(void);
 bool InitPlatform(void);
 #ifdef PLATFORM_WEB
@@ -811,6 +812,8 @@ int Psyz_VideoVSync(int mode) {
     if (mode == 0 || mode > 1) {
         if (!skip_present) {
             PlatformBackend_Present();
+        } else {
+            PlatformBackend_SkipPresent();
         }
         PollEvents();
         WaitForNextFrame(mode > 1 ? mode : 1);

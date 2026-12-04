@@ -1025,6 +1025,8 @@ static SDL_GPUTexture* PrepareRgb24(void) {
     return rgb24_texture;
 }
 
+static void PlatformBackend_SkipPresent(void) {}
+
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
