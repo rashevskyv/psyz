@@ -251,11 +251,12 @@ static const char fragment_shader_body[] = {
     // A PS1 pixel samples its UV at its own corner. A flipped quad (UV
     // falling to the right or down) is on a texel edge there: 1x takes the
     // texel above it, the other sub-pixels of a higher internal resolution
-    // took the one below, so flipped sprites moved by (n-1)/n pixel. The
-    // sub-pixels step back up to the texel of the PS1 pixel corner.
-    "    vec2 sub = mod(floor(gl_FragCoord.xy), subGrid);\n"
+    // took the one below, so flipped sprites moved by (n-1)/n pixel. A
+    // falling UV moves up by n-1 sub-pixel steps: the texel of each PS1
+    // pixel corner fills the whole PS1 pixel again, in the same order.
     "    vec2 ddx = dFdx(rawUV), ddy = dFdy(rawUV);\n"
-    "    psxUV = rawUV + sub.x * (abs(ddx) - ddx) + sub.y * (abs(ddy) - ddy);\n"
+    "    psxUV = rawUV + (subGrid.x - 1.0) * max(-ddx, 0.0) +\n"
+    "            (subGrid.y - 1.0) * max(-ddy, 0.0);\n"
     // sampled before any texel-dependent branch: mipmaps need derivatives
     "    vec4 hd = vec4(0.0);\n"
     "    if (hdOn == 1) {\n"
