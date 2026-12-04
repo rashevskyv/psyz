@@ -926,27 +926,46 @@ static void ReleaseCanvases(void) {
 }
 
 static bool EnsureCanvases(const VideoLayout* l) {
-    if (canvas_fbo[0] && canvas_res == internal_res &&
-        canvas_size.w == l->canvas.w && canvas_size.h == l->canvas.h) {
+    const bool same_size = canvas_fbo[0] && canvas_size.w == l->canvas.w &&
+                           canvas_size.h == l->canvas.h;
+    if (same_size && canvas_res == internal_res) {
         return true;
     }
     SyncDirtyCanvases(NULL);
-    ReleaseCanvases();
+    if (!same_size) {
+        ReleaseCanvases();
+    }
+    const SDL_Rect area = {0, 0, l->canvas.w, l->canvas.h};
+    const SDL_Rect old_area = ScaleRect(area, (int)canvas_res);
+    const SDL_Rect new_area = ScaleRect(area, (int)internal_res);
     bool ok = true;
     for (int i = 0; ok && i < FB_COUNT; i++) {
-        glGenTextures(1, &canvas_tex[i]);
-        glBindTexture(GL_TEXTURE_2D, canvas_tex[i]);
+        GLuint tex = 0, fbo = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexImage2D(
-            GL_TEXTURE_2D, 0, GL_RGBA8, l->canvas.w * internal_res,
-            l->canvas.h * internal_res, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glGenFramebuffers(1, &canvas_fbo[i]);
-        glBindFramebuffer(GL_FRAMEBUFFER, canvas_fbo[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, new_area.w, new_area.h, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, canvas_tex[i], 0);
-        ok =
-            glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                               GL_TEXTURE_2D, tex, 0);
+        ok = tex && fbo &&
+             glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (same_size) {
+            // The other page can still be presented before it is drawn again.
+            // VRAM holds its center only, so copy the whole old canvas.
+            if (ok && i < fb_origin_count && IsCanvasLayoutCurrent(l, i)) {
+                Blit(canvas_fbo[i], old_area, fbo, new_area);
+            } else {
+                DiscardCanvas(i);
+            }
+            glDeleteFramebuffers(1, &canvas_fbo[i]);
+            glDeleteTextures(1, &canvas_tex[i]);
+        }
+        canvas_tex[i] = tex;
+        canvas_fbo[i] = fbo;
     }
     RestoreDrawTarget();
     if (!ok) {
