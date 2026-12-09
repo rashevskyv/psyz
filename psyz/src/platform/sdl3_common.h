@@ -770,7 +770,10 @@ static void WaitForNextFrame(int frames) {
                     60e6 / wall_sum, busy_sum / 60e3, busy_max / 1e3);
             fflush(stderr);
 #ifdef __SWITCH__
-            fsync(fileno(stderr)); // keep the number if the game crashes
+            extern int g_LogSync; // sotn.ini log_sync
+            if (g_LogSync) {
+                fsync(fileno(stderr)); // keep the number if the game crashes
+            }
 #endif
             busy_sum = busy_max = wall_sum = 0;
             n = 0;
