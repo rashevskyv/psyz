@@ -57,7 +57,9 @@ int Psyz_AudioInit(void) {
         }
     }
 
-    mutex = SDL_CreateMutex();
+    if (!mutex) {
+        mutex = SDL_CreateMutex();
+    }
     if (!mutex) {
         ERRORF("failed to create audio mutex: %s", SDL_GetError());
         return -1;
@@ -72,8 +74,6 @@ int Psyz_AudioInit(void) {
         SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_callback, NULL);
     if (!sdl_stream) {
         ERRORF("failed to open audio device: %s", SDL_GetError());
-        SDL_DestroyMutex(mutex);
-        mutex = NULL;
         return -1;
     }
 
@@ -100,10 +100,8 @@ void Psyz_AudioDestroy(void) {
         SDL_DestroyAudioStream(sdl_stream);
         sdl_stream = NULL;
     }
-    if (mutex) {
-        SDL_DestroyMutex(mutex);
-        mutex = NULL;
-    }
+    // the mutex stays: a music decode thread may hold it while the Switch
+    // credits reopen the device (Destroy, then Init)
     is_audio_init = false;
 }
 

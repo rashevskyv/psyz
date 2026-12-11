@@ -216,8 +216,8 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
     }
     return !SDL_strcasecmp(key, f->packed ? ".hdt" : ".png") &&
            (r->bpp == 4 || r->bpp == 8 || r->bpp == 16) && r->x >= 0 &&
-           r->y >= 0 && r->w > 0 && r->h > 0 && r->x + r->w <= VRAM_W &&
-           r->y + r->h <= VRAM_H;
+           r->y >= 0 && r->w > 0 && r->h > 0 && r->x < VRAM_W &&
+           r->y < VRAM_H && r->w <= VRAM_W - r->x && r->h <= VRAM_H - r->y;
 }
 
 static int hd_dirs;
@@ -464,7 +464,8 @@ static HdImage* Hd_ReadPacked(const char* path, const u8* mem, size_t msize) {
         lw = MAX(1, lw / 2);
         lh = MAX(1, lh / 2);
     }
-    if ((fmt == 1 || fmt == 3) && w && h && levels && levels <= 16 &&
+    if ((fmt == 1 || fmt == 3) && w && h && w <= HD_MAX_SIZE &&
+        h <= HD_MAX_SIZE && levels && levels <= 16 &&
         want == raw && packed == n - 28 && codec <= 1 &&
         (codec || packed == raw)) {
         img = malloc(sizeof(*img) + raw);
