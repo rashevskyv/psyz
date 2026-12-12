@@ -1411,6 +1411,7 @@ static void PollEvents(void) {
             is_fullscreen = event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
             break;
         case SDL_EVENT_KEY_DOWN:
+#ifndef PLATFORM_WEB
             // Esc in fullscreen leaves it; Esc in a window quits. A held
             // key repeats: only the press counts, or it quits right after.
             if (event.key.scancode == SDL_SCANCODE_ESCAPE &&
@@ -1421,6 +1422,7 @@ static void PollEvents(void) {
                     SDL_SetAtomicInt(&quit_requested, 1);
                 }
             }
+#endif
             if (event.key.scancode == SDL_SCANCODE_F6) {
                 debug_show_vram ^= 1;
             }

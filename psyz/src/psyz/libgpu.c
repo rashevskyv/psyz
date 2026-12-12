@@ -243,7 +243,8 @@ static void GPU_Enqueue(u_long* packets) {
             // But primitives are mapped from structs, we need to align the data
             // an OT entry is a bare tag (len 0): it has no code byte to read
             int code = env->len ? getcode(env) & ~3 : 0;
-            if (code >= 0x20 && code < 0x80) {
+            if ((code >= 0x20 && code < 0x80) ||
+                (env->len && getcode(env) == 0x02)) {
                 // it is a prim, we need to split
                 u32* prim_data = (u32*)env->code;
                 for (u_long i = 0; i < env->len; i++) {
@@ -296,7 +297,7 @@ static int GPU_DataRead(RECT* rect, u_long* data) {
 static int psyz_cwb(u32* data, s32 n) {
     gpu_busy = 1;
     if (n > 0) {
-        Draw_PushPrim((u_long*)data, n);
+        DispatchPackets((u_long*)data, n);
     }
     return 0;
 }
