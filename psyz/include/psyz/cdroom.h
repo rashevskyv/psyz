@@ -1,0 +1,93 @@
+// "Heard in a small room": low-pass, reverb, lower volume and side position for
+// the CD music. 44100 Hz s16 stereo. Off, the samples pass unchanged.
+#ifndef PSYZ_CDROOM_H
+#define PSYZ_CDROOM_H
+
+#include <string.h>
+
+#define CDROOM_ONE 16384   // amount 1.0; one step a frame = 0.37 s fade
+#define CDROOM_PAN_MAX 127 // positive: the source is on the right
+#define CDROOM_PAN_CUT 200 // /256: the far side at full pan loses this
+#define CDROOM_LOWPASS 40  // /256, two poles: about 1.2 kHz
+#define CDROOM_DRY 150     // /256
+#define CDROOM_WET 100     // /256
+#define CDROOM_FEEDBACK 190 // /256
+#define CDROOM_DELAYS 2048
+
+typedef struct {
+    int amount, pan; // the current values; pan in 1/128 steps
+    unsigned n;
+    int lp[2][2]; // Q8
+    short comb[2][4][CDROOM_DELAYS];
+    short allpass[2][CDROOM_DELAYS];
+} PsyzCdRoom;
+
+static inline int cdroom_clamp(int v) {
+    return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+}
+
+// one frame: on and pan are the targets, both are reached in steps
+static inline void cdroom_step(
+    PsyzCdRoom* fx, int on, int pan, int* left, int* right) {
+    static const unsigned delays[4] = {1116, 1188, 1277, 1356};
+    int target;
+    if (!on && !fx->amount) {
+        return;
+    }
+    if (pan > CDROOM_PAN_MAX) {
+        pan = CDROOM_PAN_MAX;
+    } else if (pan < -CDROOM_PAN_MAX) {
+        pan = -CDROOM_PAN_MAX;
+    }
+    target = pan * 128;
+    if (!fx->amount) {
+        fx->pan = target; // the fade in covers the first position
+    }
+    fx->pan += (fx->pan < target) - (fx->pan > target);
+    fx->amount += on ? fx->amount < CDROOM_ONE : -1;
+    const int side = fx->pan / 128;
+    int* io[2] = {left, right};
+    for (int ch = 0; ch < 2; ch++) {
+        const int in = *io[ch];
+        const unsigned n = fx->n;
+        fx->lp[ch][0] += (((in * 256) - fx->lp[ch][0]) / 256) * CDROOM_LOWPASS;
+        fx->lp[ch][1] +=
+            ((fx->lp[ch][0] - fx->lp[ch][1]) / 256) * CDROOM_LOWPASS;
+        const int s = fx->lp[ch][1] / 256;
+        int wet = 0;
+        for (int c = 0; c < 4; c++) {
+            short* buf = fx->comb[ch][c];
+            const int d =
+                buf[(n - delays[c] - ch * 23) & (CDROOM_DELAYS - 1)];
+            buf[n & (CDROOM_DELAYS - 1)] =
+                (short)cdroom_clamp(s / 4 + d * CDROOM_FEEDBACK / 256);
+            wet += d;
+        }
+        wet /= 4;
+        const int a =
+            fx->allpass[ch][(n - 556 - ch * 23) & (CDROOM_DELAYS - 1)];
+        fx->allpass[ch][n & (CDROOM_DELAYS - 1)] =
+            (short)cdroom_clamp(wet + a / 2);
+        int out = (s * CDROOM_DRY + (a - wet / 2) * CDROOM_WET) / 256;
+        const int far_side = ch == 0 ? side : -side;
+        if (far_side > 0) {
+            out = out * (256 - far_side * CDROOM_PAN_CUT / CDROOM_PAN_MAX) /
+                  256;
+        }
+        out = cdroom_clamp(out);
+        *io[ch] = in + (out - in) * fx->amount / CDROOM_ONE;
+    }
+    fx->n++;
+    if (!on && !fx->amount) {
+        memset(fx, 0, sizeof(*fx)); // no old tail on the next entry
+    }
+}
+
+// psyz_spu.c. The targets for the CD input of the SPU; Psyz_CdRoomProcess
+// applies the same targets to a music stream outside the SPU.
+void Psyz_SpuSetCdRoom(int on, int pan);
+void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count);
+// hold the SPU voices and reverb at one sample; the CD input goes on
+void Psyz_SpuSetHold(int hold);
+
+#endif

@@ -1,5 +1,6 @@
 #include <psyz.h>
 #include <psyz/log.h>
+#include <psyz/cdroom.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,27 @@ static struct {
 u8* Psyz_SpuGetRam(void) { return spu.ram; }
 
 unsigned Psyz_SpuTicks(void) { return spu.ticks; }
+
+// set by the game thread, read by the audio thread
+static volatile int cd_room_on, cd_room_pan, spu_hold;
+static PsyzCdRoom cd_room;
+
+void Psyz_SpuSetCdRoom(int on, int pan) {
+    cd_room_on = on;
+    cd_room_pan = pan;
+}
+
+void Psyz_SpuSetHold(int hold) { spu_hold = hold; }
+
+void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count) {
+    const int on = cd_room_on, pan = cd_room_pan;
+    for (int i = 0; i < count; i++) {
+        int l = frames[i * 2], r = frames[i * 2 + 1];
+        cdroom_step(fx, on, pan, &l, &r);
+        frames[i * 2] = (short)l;
+        frames[i * 2 + 1] = (short)r;
+    }
+}
 
 // tests: PSYZ_CD_CAPTURE=<file> writes 4 s16 per output frame: the CD
 // samples before and after the CD volume
@@ -360,7 +382,8 @@ static void spu_tick(short* out) {
 
     // decode+resample, scale volume by ADSR envelope, then mix voices
     short v1_sample = 0, v3_sample = 0;
-    for (int v = 0; v < PSYZ_SPU_NUM_VOICES; v++) {
+    const int hold = spu_hold;
+    for (int v = 0; !hold && v < PSYZ_SPU_NUM_VOICES; v++) {
         if (!spu.voice[v].active)
             continue;
         if (spu.voice[v].key_off_wait && !--spu.voice[v].key_off_wait) {
@@ -396,15 +419,19 @@ static void spu_tick(short* out) {
         reverb_input_left = reverb_input_right = 0;
     }
 
-    reverb_tick(clamp16(reverb_input_left >> 1),
-                clamp16(reverb_input_right >> 1), reverb_output);
-    left_sum += (reverb_output[0] * spu_s16(rxx->rev_vol.left)) >> 14;
-    right_sum += (reverb_output[1] * spu_s16(rxx->rev_vol.right)) >> 14;
+    if (!hold) {
+        reverb_tick(clamp16(reverb_input_left >> 1),
+                    clamp16(reverb_input_right >> 1), reverb_output);
+        left_sum += (reverb_output[0] * spu_s16(rxx->rev_vol.left)) >> 14;
+        right_sum += (reverb_output[1] * spu_s16(rxx->rev_vol.right)) >> 14;
+    }
 
     // Mix CD audio per SPUCNT and cd_vol registers.
+    int room_left = cd_left, room_right = cd_right;
+    cdroom_step(&cd_room, cd_room_on, cd_room_pan, &room_left, &room_right);
     if (spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE) {
-        left_sum += (cd_left * rxx->cd_vol.left) >> 14;
-        right_sum += (cd_right * rxx->cd_vol.right) >> 14;
+        left_sum += (room_left * rxx->cd_vol.left) >> 14;
+        right_sum += (room_right * rxx->cd_vol.right) >> 14;
     }
     cd_capture_frame(cd_left, cd_right,
                      spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE
