@@ -51,12 +51,12 @@ u8* Psyz_SpuGetRam(void) { return spu.ram; }
 unsigned Psyz_SpuTicks(void) { return spu.ticks; }
 
 // set by the game thread, read by the audio thread
-static volatile int cd_room_on, cd_room_pan, spu_hold, cd_hold;
+static volatile int cd_room_level, cd_room_pan, spu_hold, cd_hold;
 static int spu_hold_ramp, cd_hold_ramp; // audio thread
 static PsyzCdRoom cd_room;
 
-void Psyz_SpuSetCdRoom(int on, int pan) {
-    cd_room_on = on;
+void Psyz_SpuSetCdRoom(int level, int pan) {
+    cd_room_level = level;
     cd_room_pan = pan;
 }
 
@@ -65,10 +65,10 @@ void Psyz_SpuSetHold(int hold) { spu_hold = hold; }
 void Psyz_SpuSetCdHold(int hold) { cd_hold = hold; }
 
 void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count) {
-    const int on = cd_room_on, pan = cd_room_pan;
+    const int level = cd_room_level, pan = cd_room_pan;
     for (int i = 0; i < count; i++) {
         int l = frames[i * 2], r = frames[i * 2 + 1];
-        cdroom_step(fx, on, pan, &l, &r);
+        cdroom_step(fx, level, pan, &l, &r);
         frames[i * 2] = (short)l;
         frames[i * 2 + 1] = (short)r;
     }
@@ -442,7 +442,7 @@ static void spu_tick(short* out) {
 
     // Mix CD audio per SPUCNT and cd_vol registers.
     int room_left = cd_left, room_right = cd_right;
-    cdroom_step(&cd_room, cd_room_on, cd_room_pan, &room_left, &room_right);
+    cdroom_step(&cd_room, cd_room_level, cd_room_pan, &room_left, &room_right);
     if (spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE) {
         left_sum += (room_left * rxx->cd_vol.left) >> 14;
         right_sum += (room_right * rxx->cd_vol.right) >> 14;
