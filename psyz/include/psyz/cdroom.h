@@ -87,7 +87,18 @@ static inline void cdroom_step(
 // applies the same targets to a music stream outside the SPU.
 void Psyz_SpuSetCdRoom(int on, int pan);
 void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count);
-// hold the SPU voices and reverb at one sample; the CD input goes on
+// hold the SPU voices and reverb: they fade out and stand still until the
+// release, which fades them in; the CD input goes on
 void Psyz_SpuSetHold(int hold);
+// hold the CD input the same way: no sample is taken while it is held
+void Psyz_SpuSetCdHold(int hold);
+
+#define CDROOM_HOLD_RAMP 64 // samples of a hold fade, 1.5 ms: no click
+
+// one frame of a hold fade; the gain of the held input, 64 to 0 (stand still)
+static inline int cdroom_hold_gain(int hold, int* ramp) {
+    *ramp += hold ? *ramp < CDROOM_HOLD_RAMP : -(*ramp > 0);
+    return CDROOM_HOLD_RAMP - *ramp;
+}
 
 #endif
