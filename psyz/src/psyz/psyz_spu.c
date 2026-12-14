@@ -52,15 +52,18 @@ unsigned Psyz_SpuTicks(void) { return spu.ticks; }
 
 // set by the game thread, read by the audio thread
 static volatile int cd_volume = CDROOM_FULL, cd_muffle, cd_pan, room_reverb;
+static volatile int room_mono;
 static volatile int spu_hold, cd_hold;
 static int spu_hold_ramp, cd_hold_ramp; // audio thread
 static PsyzCdRoom cd_room;
 
-void Psyz_SpuSetCdRoom(int volume, int muffle, int pan, int reverb) {
+void Psyz_SpuSetCdRoom(
+    int volume, int muffle, int pan, int reverb, int mono) {
     cd_volume = volume;
     cd_muffle = muffle;
     cd_pan = pan;
     room_reverb = reverb;
+    room_mono = mono;
 }
 
 void Psyz_SpuSetHold(int hold) { spu_hold = hold; }
@@ -73,7 +76,7 @@ void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count) {
     for (int i = 0; i < count; i++) {
         int l = frames[i * 2], r = frames[i * 2 + 1];
         cdroom_music(&fx->music, volume, muffle, pan, &l, &r);
-        cdroom_reverb(&fx->reverb, reverb, l, r, &l, &r);
+        cdroom_reverb(&fx->reverb, reverb, room_mono, l, r, &l, &r);
         frames[i * 2] = (short)cdroom_clamp(l);
         frames[i * 2 + 1] = (short)cdroom_clamp(r);
     }
@@ -85,7 +88,7 @@ void Psyz_RoomReverbF32(
     const int right = channels > 1; // mono: both sides are sample 0
     for (int i = 0; i < frames; i++, samples += channels) {
         int l = 0, r = 0;
-        cdroom_reverb(rv, reverb, (int)(samples[0] * 32767.0f),
+        cdroom_reverb(rv, reverb, room_mono, (int)(samples[0] * 32767.0f),
                       (int)(samples[right] * 32767.0f), &l, &r);
         samples[0] += (float)l / 32767.0f;
         if (right) {
@@ -471,8 +474,8 @@ static void spu_tick(short* out) {
     // one room reverb over all that is heard: the voices and the music. The
     // bus is twice the output scale
     int wet_left = 0, wet_right = 0;
-    cdroom_reverb(&cd_room.reverb, room_reverb, left_sum >> 1, right_sum >> 1,
-                  &wet_left, &wet_right);
+    cdroom_reverb(&cd_room.reverb, room_reverb, room_mono, left_sum >> 1,
+                  right_sum >> 1, &wet_left, &wet_right);
     left_sum += wet_left * 2;
     right_sum += wet_right * 2;
     cd_capture_frame(cd_left, cd_right,

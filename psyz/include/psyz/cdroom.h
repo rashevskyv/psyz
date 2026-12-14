@@ -86,9 +86,11 @@ static inline void cdroom_music(
 }
 
 // one frame of the room reverb: adds the wet part of in to *left and *right.
-// level 0..CDROOM_FULL is the wet gain, reached in steps.
-static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int in_left,
-                                 int in_right, int* left, int* right) {
+// level 0..CDROOM_FULL is the wet gain, reached in steps. mono: the same wet
+// part on both sides.
+static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int mono,
+                                 int in_left, int in_right, int* left,
+                                 int* right) {
     static const unsigned delays[4] = {1116, 1188, 1277, 1356};
     const int goal = cdroom_goal(level);
     if (!goal && !rv->amount) {
@@ -96,7 +98,7 @@ static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int in_left,
     }
     cdroom_ramp(&rv->amount, goal);
     const int in[2] = {cdroom_clamp(in_left), cdroom_clamp(in_right)};
-    int* io[2] = {left, right};
+    int out[2];
     const unsigned n = rv->n;
     for (int ch = 0; ch < 2; ch++) {
         int wet = 0;
@@ -112,8 +114,13 @@ static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int in_left,
             rv->allpass[ch][(n - 556 - ch * 23) & (CDROOM_DELAYS - 1)];
         rv->allpass[ch][n & (CDROOM_DELAYS - 1)] =
             (short)cdroom_clamp(wet + a / 2);
-        *io[ch] += (a - wet / 2) * rv->amount / CDROOM_ONE;
+        out[ch] = (a - wet / 2) * rv->amount / CDROOM_ONE;
     }
+    if (mono) {
+        out[0] = out[1] = (out[0] + out[1]) / 2;
+    }
+    *left += out[0];
+    *right += out[1];
     rv->n++;
     if (!goal && !rv->amount) {
         memset(rv, 0, sizeof(*rv)); // no old tail on the next entry
@@ -123,7 +130,8 @@ static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int in_left,
 // psyz_spu.c. The targets of this frame: the music stage of the CD input and
 // the wet gain of the room reverb over all the SPU output. The two functions
 // below apply the same targets to sound outside the SPU.
-void Psyz_SpuSetCdRoom(int volume, int muffle, int pan, int reverb);
+void Psyz_SpuSetCdRoom(
+    int volume, int muffle, int pan, int reverb, int mono);
 void Psyz_CdRoomProcess(PsyzCdRoom* fx, short* frames, int count); // music
 // sound effects, interleaved float: the room reverb only
 void Psyz_RoomReverbF32(
