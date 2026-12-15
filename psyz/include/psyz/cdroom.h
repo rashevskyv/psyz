@@ -13,6 +13,9 @@
 #define CDROOM_LOWPASS 40  // /256, two poles: about 1.2 kHz
 #define CDROOM_FEEDBACK 190 // /256
 #define CDROOM_DELAYS 2048
+// The tail of the comb net is about -13 dB at full level; the wet gain makes
+// the full level about as loud as the dry sound, so each step is heard
+#define CDROOM_WET 4
 
 // zeroed: full volume, clear, in the middle
 typedef struct {
@@ -114,7 +117,8 @@ static inline void cdroom_reverb(PsyzRoomReverb* rv, int level, int mono,
             rv->allpass[ch][(n - 556 - ch * 23) & (CDROOM_DELAYS - 1)];
         rv->allpass[ch][n & (CDROOM_DELAYS - 1)] =
             (short)cdroom_clamp(wet + a / 2);
-        out[ch] = (a - wet / 2) * rv->amount / CDROOM_ONE;
+        out[ch] = (int)((long long)(a - wet / 2) * rv->amount * CDROOM_WET /
+                        CDROOM_ONE);
     }
     if (mono) {
         out[0] = out[1] = (out[0] + out[1]) / 2;
