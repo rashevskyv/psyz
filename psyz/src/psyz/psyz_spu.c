@@ -1,5 +1,6 @@
 #include <psyz.h>
 #include <psyz/log.h>
+#include <psyz/audio.h>
 #include <psyz/cdroom.h>
 #include <assert.h>
 #include <stdio.h>
@@ -210,6 +211,12 @@ void Psyz_SpuWrite(unsigned int reg_offset, unsigned short value) {
         return;
     }
     _spu_RXX->raw[reg_offset >> 1] = value;
+    // key on/off changes voices that the audio thread is mixing
+    const int lock = value && reg_offset >= offsetof(SPU_RXX, key_on[0]) &&
+                     reg_offset <= offsetof(SPU_RXX, key_off[1]);
+    if (lock) {
+        Psyz_AudioLock();
+    }
     if (reg_offset == offsetof(SPU_RXX, key_on[0])) { // voices 0..15
         for (int v = 0; v < 16; v++) {
             if (value & (1u << v))
@@ -237,6 +244,9 @@ void Psyz_SpuWrite(unsigned int reg_offset, unsigned short value) {
     } else if (reg_offset == offsetof(SPU_RXX, trans_fifo)) {
         Psyz_SpuFifoWrite(value);
     }
+    if (lock) {
+        Psyz_AudioUnlock();
+    }
 }
 
 unsigned short Psyz_SpuRead(unsigned int reg_offset) {
@@ -253,6 +263,14 @@ unsigned short Psyz_SpuRead(unsigned int reg_offset) {
         // bit 11, capture-buffer half-pointer, flipped by spu_tick.
         return (_spu_RXX->rxx.spucnt & 0x3F) |
                (_spu_RXX->rxx.spustat & (1u << 11));
+    }
+    // ENVX of a new voice stays 0 until the audio thread steps it: report 1,
+    // or the game takes the voice for free and reuses it
+    if (reg_offset < PSYZ_SPU_NUM_VOICES * 0x10 && (reg_offset & 0xF) == 0x0C) {
+        const VoiceState* vs = &spu.voice[reg_offset >> 4];
+        if (vs->active && vs->env_state == ADSR_ATTACK && !vs->env_vol) {
+            return 1;
+        }
     }
     return _spu_RXX->raw[reg_offset >> 1];
 }
