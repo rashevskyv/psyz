@@ -59,6 +59,34 @@ void Psyz_AudioUnlock(void);
  */
 unsigned Psyz_SpuTicks(void);
 
+/**
+ * @brief Diagnostic: nonzero swaps left and right in the final output
+ *
+ * Read on every audio callback, so it can change at any time.
+ */
+extern int Psyz_AudioSwapLR;
+
+/**
+ * @brief Swap the left and right sample of each frame of an interleaved
+ * stereo S16 buffer
+ */
+static inline void Psyz_AudioSwapLRS16(short* buf, int frames) {
+    for (int i = 0; i < frames; i++) {
+        short l = buf[2 * i];
+        buf[2 * i] = buf[2 * i + 1];
+        buf[2 * i + 1] = l;
+    }
+}
+
+/** Same for an interleaved stereo float buffer. */
+static inline void Psyz_AudioSwapLRF32(float* buf, int frames) {
+    for (int i = 0; i < frames; i++) {
+        float l = buf[2 * i];
+        buf[2 * i] = buf[2 * i + 1];
+        buf[2 * i + 1] = l;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif
