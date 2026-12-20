@@ -51,6 +51,8 @@ u8* Psyz_SpuGetRam(void) { return spu.ram; }
 
 unsigned Psyz_SpuTicks(void) { return spu.ticks; }
 
+int Psyz_AudioSfxVolume = 100; // sotn.ini sfx_volume
+
 // set by the game thread, read by the audio thread
 static volatile int cd_volume = CDROOM_FULL, cd_muffle, cd_pan, room_reverb;
 static volatile int room_mono;
@@ -478,8 +480,10 @@ static void spu_tick(short* out) {
         left_sum += (reverb_output[0] * spu_s16(rxx->rev_vol.left)) >> 14;
         right_sum += (reverb_output[1] * spu_s16(rxx->rev_vol.right)) >> 14;
     }
-    left_sum = left_sum * gain / CDROOM_HOLD_RAMP;
-    right_sum = right_sum * gain / CDROOM_HOLD_RAMP;
+    // sfx_volume: the voices and their reverb, before the CD input
+    const int sfx = Psyz_AudioSfxVolume;
+    left_sum = Psyz_AudioPercent(left_sum * gain / CDROOM_HOLD_RAMP, sfx);
+    right_sum = Psyz_AudioPercent(right_sum * gain / CDROOM_HOLD_RAMP, sfx);
 
     // Mix CD audio per SPUCNT and cd_vol registers.
     int room_left = cd_left, room_right = cd_right;

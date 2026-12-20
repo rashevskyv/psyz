@@ -7,7 +7,8 @@
 #define N_CHANNELS 2
 #define SAMPLE_SIZE sizeof(short)
 
-int Psyz_AudioSwapLR; // sotn.ini audio_swap_lr
+int Psyz_AudioSwapLR;  // sotn.ini audio_swap_lr
+int Psyz_AudioBalance; // sotn.ini audio_balance
 static SDL_AudioStream* sdl_stream;
 static SDL_Mutex* mutex;
 static Uint64 cb_slowest_ns; // the longest callback, the lock wait included
@@ -40,6 +41,7 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
         if (Psyz_AudioSwapLR) {
             Psyz_AudioSwapLRS16(buf, batch);
         }
+        Psyz_AudioBalanceS16(buf, batch, Psyz_AudioBalance);
         SDL_PutAudioStreamData(stream, buf, batch * N_CHANNELS * SAMPLE_SIZE);
         num_frames -= batch;
     }
