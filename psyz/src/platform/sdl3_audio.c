@@ -12,6 +12,16 @@ int Psyz_AudioBalance; // sotn.ini audio_balance
 static SDL_AudioStream* sdl_stream;
 static SDL_Mutex* mutex;
 static Uint64 cb_slowest_ns; // the longest callback, the lock wait included
+static PsyzAudioTest audio_test; // under the mutex
+
+void Psyz_AudioTest(int channel, int signal, int level_db, int duration_ms) {
+    Psyz_AudioLock();
+    Psyz_AudioTestStart(&audio_test, channel, signal, level_db, duration_ms,
+                        PSYZ_SPU_SAMPLE_RATE);
+    Psyz_AudioUnlock();
+}
+
+int Psyz_AudioTestPlaying(void) { return Psyz_AudioTestActive(&audio_test); }
 
 // the longest audio callback since the last call, in microseconds
 unsigned Psyz_AudioSlowestCallbackUs(void) {
@@ -38,10 +48,15 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
         if (batch > 2048)
             batch = 2048;
         Psyz_SpuPullSamples(buf, batch);
-        if (Psyz_AudioSwapLR) {
-            Psyz_AudioSwapLRS16(buf, batch);
+        if (Psyz_AudioTestActive(&audio_test)) {
+            // the hardware test replaces the mix: no swap, balance or volume
+            Psyz_AudioTestRender(&audio_test, buf, batch);
+        } else {
+            if (Psyz_AudioSwapLR) {
+                Psyz_AudioSwapLRS16(buf, batch);
+            }
+            Psyz_AudioBalanceS16(buf, batch, Psyz_AudioBalance);
         }
-        Psyz_AudioBalanceS16(buf, batch, Psyz_AudioBalance);
         SDL_PutAudioStreamData(stream, buf, batch * N_CHANNELS * SAMPLE_SIZE);
         num_frames -= batch;
     }

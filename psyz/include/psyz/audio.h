@@ -6,6 +6,8 @@
  * @brief Host audio subsystem backend endpoints.
  */
 
+#include <math.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -150,6 +152,92 @@ static inline void Psyz_AudioBalanceF32(float* buf, int frames, int b) {
     for (int i = 0; i < frames; i++) {
         float v = buf[2 * i + ch] * g;
         buf[2 * i + ch] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+    }
+}
+
+/** The signals of Psyz_AudioTest */
+enum {
+    PSYZ_TEST_TONE_1K,  /**< a 1 kHz sine */
+    PSYZ_TEST_TONE_100, /**< a 100 Hz sine */
+    PSYZ_TEST_NOISE,    /**< white noise */
+    PSYZ_TEST_SWEEP,    /**< a sine from 100 Hz to 8 kHz, logarithmic */
+};
+#define PSYZ_TEST_TAIL_MS 200 /**< silence on both channels after a signal */
+
+/** The state of the hardware test generator */
+typedef struct {
+    int channel;    /**< 0 left, 1 right */
+    int signal;     /**< PSYZ_TEST_* */
+    float amp;      /**< the peak in S16 units */
+    float phase;    /**< radians */
+    float rate;     /**< frames per second */
+    unsigned pos;   /**< frames done */
+    unsigned len;   /**< frames of signal */
+    unsigned end;   /**< len and the tail */
+    unsigned seed;  /**< the noise */
+} PsyzAudioTest;
+
+/**
+ * @brief Diagnostic: play a raw test signal on one physical output channel
+ *
+ * For duration_ms the signal at level_db dBFS (peak, 0 or less) goes to the
+ * channel (0 left, 1 right) and exact silence to the other; then
+ * PSYZ_TEST_TAIL_MS of silence on both. Meanwhile the signal replaces the
+ * whole output of the audio callback: no SPU mix, no Psyz_AudioSwapLR, no
+ * Psyz_AudioBalance, no volume. The SPU still runs, so its clock goes on. A
+ * duration of 0 or less stops the test at once. Safe from any thread.
+ */
+void Psyz_AudioTest(int channel, int signal, int level_db, int duration_ms);
+
+/** 1 while a test signal or its tail plays */
+int Psyz_AudioTestPlaying(void);
+
+static inline void Psyz_AudioTestStart(PsyzAudioTest* t, int channel,
+                                       int signal, int level_db,
+                                       int duration_ms, int rate) {
+    t->channel = channel ? 1 : 0;
+    t->signal = signal;
+    t->amp = 32767.0f * powf(10.0f, (level_db < 0 ? level_db : 0) / 20.0f);
+    t->phase = 0.0f;
+    t->rate = (float)rate;
+    t->pos = 0;
+    t->len = duration_ms > 0 ? (unsigned)((long long)duration_ms * rate / 1000)
+                             : 0;
+    t->end = t->len ? t->len + PSYZ_TEST_TAIL_MS * rate / 1000 : 0;
+    t->seed = 1;
+}
+
+static inline int Psyz_AudioTestActive(const PsyzAudioTest* t) {
+    return t->pos < t->end;
+}
+
+/** Overwrite frames of an interleaved stereo S16 buffer with the test. */
+static inline void Psyz_AudioTestRender(PsyzAudioTest* t, short* buf,
+                                        int frames) {
+    const float two_pi = 6.28318531f;
+    for (int i = 0; i < frames; i++) {
+        float v = 0.0f;
+        if (t->pos < t->len) {
+            if (t->signal == PSYZ_TEST_NOISE) {
+                t->seed = t->seed * 1664525u + 1013904223u;
+                v = (float)((int)(t->seed >> 16) - 32768) / 32768.0f;
+            } else {
+                float f = t->signal == PSYZ_TEST_TONE_1K    ? 1000.0f
+                          : t->signal == PSYZ_TEST_TONE_100 ? 100.0f
+                          : 100.0f * powf(80.0f, (float)t->pos / t->len);
+                v = sinf(t->phase);
+                t->phase += two_pi * f / t->rate;
+                if (t->phase >= two_pi) {
+                    t->phase -= two_pi;
+                }
+            }
+            v *= t->amp;
+        }
+        if (t->pos < t->end) {
+            t->pos++;
+        }
+        buf[2 * i + t->channel] = (short)(v < 0.0f ? v - 0.5f : v + 0.5f);
+        buf[2 * i + 1 - t->channel] = 0;
     }
 }
 
