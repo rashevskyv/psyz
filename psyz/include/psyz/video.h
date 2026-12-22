@@ -173,6 +173,17 @@ int Psyz_VideoSetAspectMode(PsyzAspectMode mode);
 void Psyz_VideoSetLinearPresent(int on);
 
 /**
+ * @brief Screen shader of the present, 0 (the default) for none
+ *
+ * The finished picture is drawn to the window through one retro shader:
+ * 1 scanlines, 2 LCD grid, 3 CRT zfast, 4 CRT Easymode, 5 CRT Geom, 6 xBR.
+ * Late passes and the overlay stay on top, unfiltered. HD art is drawn at
+ * the game's resolution while a shader is on. Read at each present, so a
+ * change acts at once. sdl3_gl only; sdl3_gpu ignores it.
+ */
+extern int Psyz_Shader;
+
+/**
  * @brief Keep the shown frame: VSync(0) does not present while this is on
  *
  * For a game that runs many frames of logic in a row with nothing to show

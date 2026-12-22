@@ -1091,7 +1091,8 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             fprintf(stderr, "[hd] %s on\n", f->path);
         }
         f->last_use = hd_frame;
-        hd_draw.over = hd_on == 2 && !r->play;
+        // a screen shader takes the whole picture: no HD pass over it
+        hd_draw.over = hd_on == 2 && !r->play && !Fx_Active();
         if (!hd_draw.over) {
             hd_recent = 2; // the overlay (mode 2) keeps the resolution
         }

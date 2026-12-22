@@ -28,6 +28,7 @@
 #include "sdl3_common.h"
 #include "sdl3_draw.h"
 #include "rgb24.h"
+static bool Fx_Active(void); // the screen shader, hdtex.h asks
 #include "hdtex.h"
 
 // Psyz_HdTexEnable(2): each HD primitive of the frame is drawn again at
@@ -470,6 +471,153 @@ static GLuint Init_SetupShader() {
     return program;
 }
 
+#include "screen_shaders.h"
+
+#define FX_COUNT ((int)(sizeof(screen_shaders) / sizeof(screen_shaders[0])))
+static struct {
+    GLuint program; // 0 until the first use
+    GLint src_size, out_size;
+    bool failed;
+} fx[FX_COUNT];
+static GLuint fx_tex, fx_fbo, fx_vao; // fx_tex: the game picture at 1x
+static int fx_w, fx_h;
+
+static bool Fx_Active(void) {
+    return Psyz_Shader > 0 && Psyz_Shader <= FX_COUNT &&
+           !fx[Psyz_Shader - 1].failed;
+}
+
+static bool Fx_Build(int i) {
+    const GLuint vs =
+        Init_CompileShader(screen_shaders[i].vert, GL_VERTEX_SHADER);
+    const GLuint fs =
+        Init_CompileShader(screen_shaders[i].frag, GL_FRAGMENT_SHADER);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    GLint vs_ok = 0, fs_ok = 0, linked = 0;
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &vs_ok);
+    glGetShaderiv(fs, GL_COMPILE_STATUS, &fs_ok);
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!vs_ok || !fs_ok || !linked) {
+        char log[512] = "";
+        glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        ERRORF("screen shader %s failed: %s", screen_shaders[i].name, log);
+        glDeleteProgram(program);
+        return false;
+    }
+    fx[i].program = program;
+    fx[i].src_size = glGetUniformLocation(program, "u_src_size");
+    fx[i].out_size = glGetUniformLocation(program, "u_out_size");
+    return true;
+}
+
+// leaves the texture of unit 0 and the draw framebuffer changed
+static bool Fx_Target(int w, int h) {
+    if (fx_fbo && fx_w == w && fx_h == h) {
+        return true;
+    }
+    if (!fx_fbo) {
+        glGenTextures(1, &fx_tex);
+        glGenFramebuffers(1, &fx_fbo);
+    }
+    glBindTexture(GL_TEXTURE_2D, fx_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 NULL);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, fx_tex, 0);
+    const bool ok = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) ==
+                    GL_FRAMEBUFFER_COMPLETE;
+    fx_w = ok ? w : 0;
+    fx_h = ok ? h : 0;
+    return ok;
+}
+
+// The present through the screen shader, in place of the blit to the window.
+// s: texels of src_fbo, row s.y is the top of the picture; gw x gh: its size
+// in game pixels; d: window coordinates, y from the bottom. Expects the
+// scissor off; leaves src_fbo to read, the window to draw and the other state
+// as it was. False, with that framebuffer and texture state, when the shader
+// is off or cannot run.
+static bool Fx_Present(
+    GLuint src_fbo, SDL_Rect s, int gw, int gh, SDL_Rect d) {
+    if (!Fx_Active() || s.w <= 0 || s.h <= 0 || gw <= 0 || gh <= 0 ||
+        d.w <= 0 || d.h <= 0) {
+        return false;
+    }
+    const int i = Psyz_Shader - 1;
+    GLint texture, program, vao, vp[4];
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    bool ok = fx[i].program || Fx_Build(i);
+    if (ok && !Fx_Target(gw, gh)) {
+        ERRORF("screen shader %s: no %dx%d framebuffer", screen_shaders[i].name,
+               gw, gh);
+        ok = false;
+    }
+    if (!ok) {
+        fx[i].failed = true; // no retry every frame
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        return false;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_fbo);
+    glBlitFramebuffer(s.x, s.y, s.x + s.w, s.y + s.h, 0, 0, gw, gh,
+                      GL_COLOR_BUFFER_BIT,
+                      s.w == gw && s.h == gh ? GL_NEAREST : GL_LINEAR);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glViewport(d.x, d.y, d.w, d.h);
+    glDisable(GL_BLEND);
+    if (!fx_vao) {
+        glGenVertexArrays(1, &fx_vao);
+    }
+    glBindVertexArray(fx_vao);
+    glUseProgram(fx[i].program);
+    glBindTexture(GL_TEXTURE_2D, fx_tex);
+    glTexParameteri(
+        GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screen_shaders[i].filter);
+    glTexParameteri(
+        GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screen_shaders[i].filter);
+    glUniform2f(fx[i].src_size, (float)gw, (float)gh);
+    glUniform2f(fx[i].out_size, (float)d.w, (float)d.h);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glEnable(GL_BLEND);
+    glBindVertexArray(vao);
+    glUseProgram(program);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    return true;
+}
+
+static void Fx_Reset(void) {
+    for (int i = 0; i < FX_COUNT; i++) {
+        if (fx[i].program) {
+            glDeleteProgram(fx[i].program);
+        }
+    }
+    memset(fx, 0, sizeof(fx));
+    if (fx_fbo) {
+        glDeleteFramebuffers(1, &fx_fbo);
+        glDeleteTextures(1, &fx_tex);
+        fx_fbo = fx_tex = 0;
+        fx_w = fx_h = 0;
+    }
+    if (fx_vao) {
+        glDeleteVertexArrays(1, &fx_vao);
+        fx_vao = 0;
+    }
+}
+
 static PsyzOverlayInitCB_SDL3GL overlay_init_cb;
 PsyzOverlayInitCB_SDL3GL Psyz_OverlayInit_SDL3GL(PsyzOverlayInitCB_SDL3GL cb) {
     const PsyzOverlayInitCB_SDL3GL prev = overlay_init_cb;
@@ -768,7 +916,9 @@ static void ApplyPendingInternalRes(void) {
     }
     // HD primitives in the last frames: output resolution, or the PNG
     // pixels are lost on a 1x canvas
-    const bool hd_forced = hd_recent > 0 && !hd_res_failed;
+    // not with a screen shader: it draws the picture at 1x, HD art is drawn
+    // into it through its mipmaps
+    const bool hd_forced = hd_recent > 0 && !hd_res_failed && !Fx_Active();
     unsigned want = set_internal_res;
     if (internal_res_auto || hd_forced) {
         VideoLayout layout = ResolveVideoLayout();
@@ -1226,20 +1376,35 @@ static void PlatformBackend_Present(void) {
             const SDL_Rect p = GetCanvasPresentRect(&layout, win.w, win.h);
             const int cw = layout.canvas.w * (int)canvas_res;
             const int ch = layout.canvas.h * (int)canvas_res;
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, canvas_fbo[fb_index]);
-            glBlitFramebuffer(0, ch, cw, 0, p.x, win.h - p.y - p.h, p.x + p.w,
-                              win.h - p.y, GL_COLOR_BUFFER_BIT,
-                              present_linear ? GL_LINEAR : GL_NEAREST);
-            if (hd_over_count) {
-                Hd_DrawOver(fb_index, p, win.h);
+            if (Fx_Present(canvas_fbo[fb_index], (SDL_Rect){0, 0, cw, ch},
+                           layout.canvas.w, layout.canvas.h,
+                           (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h})) {
+                // the picture has the HD art: no pass over it, but the
+                // entries count as shown
+                PlatformBackend_SkipPresent();
+            } else {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, canvas_fbo[fb_index]);
+                glBlitFramebuffer(
+                    0, ch, cw, 0, p.x, win.h - p.y - p.h, p.x + p.w,
+                    win.h - p.y, GL_COLOR_BUFFER_BIT,
+                    present_linear ? GL_LINEAR : GL_NEAREST);
+                if (hd_over_count) {
+                    Hd_DrawOver(fb_index, p, win.h);
+                }
             }
             Late_Draw(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h},
                       (SDL_Rect){0, 0, canvas_size.w, canvas_size.h}, false);
         }
     } else if (disp_on) {
-        glBlitFramebuffer(src.x * n, (src.y + src.h) * n, (src.x + src.w) * n,
-                          src.y * n, dst.x, dst.y, dst.x + dst.w, dst.y + dst.h,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (debug_show_vram ||
+            !Fx_Present(use_rgb24 ? rgb24_fbo : GetDrawFbo(),
+                        (SDL_Rect){src.x * n, src.y * n, src.w * n, src.h * n},
+                        src.w, src.h, dst)) {
+            glBlitFramebuffer(
+                src.x * n, (src.y + src.h) * n, (src.x + src.w) * n, src.y * n,
+                dst.x, dst.y, dst.x + dst.w, dst.y + dst.h, GL_COLOR_BUFFER_BIT,
+                GL_NEAREST);
+        }
         if (!use_rgb24 && !debug_show_vram) {
             Late_Draw(-1, dst, src, false);
         }
@@ -1331,6 +1496,7 @@ void ResetPlatform(void) {
         scaled_vram_fbo = 0;
     }
     ReleaseCanvases();
+    Fx_Reset();
     internal_res = 1;
     glDeleteTextures(1, &rgb24_texture);
     rgb24_texture = 0;
