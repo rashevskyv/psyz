@@ -20,6 +20,13 @@ typedef void (*PsyzOverlayDestroyCB)(void);
 // Returns the previous callback, or NULL if none was set.
 PsyzOverlayFrameCB Psyz_OverlayFrameCB(PsyzOverlayFrameCB cb);
 
+// Called after the game picture is on the window and before the late screen
+// (Psyz_VideoSetLateScreen): what it draws covers the game and lies under the
+// late primitives. The window framebuffer is bound; the callback must leave
+// the graphics state as it was. OpenGL backend only.
+typedef void (*PsyzUnderlayCB)(int win_w, int win_h);
+void Psyz_UnderlayCB(PsyzUnderlayCB cb);
+
 // Register the destroy callback.
 // Returns the previous callback, or NULL if none was set.
 PsyzOverlayDestroyCB Psyz_OverlayDestroyCB(PsyzOverlayDestroyCB cb);

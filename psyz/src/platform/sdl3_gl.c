@@ -1503,6 +1503,9 @@ static void PlatformBackend_Present(void) {
     if (fb_index < 0) {
         hd_over_count = 0;
     }
+    if (underlay_cb) {
+        underlay_cb(win.w, win.h);
+    }
     Late_DrawScreen(win.w, win.h);
     if (overlay_frame_cb) {
         overlay_frame_cb();

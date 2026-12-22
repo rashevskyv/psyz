@@ -250,6 +250,9 @@ PsyzOverlayFrameCB Psyz_OverlayFrameCB(PsyzOverlayFrameCB cb) {
     return prev;
 }
 
+static PsyzUnderlayCB underlay_cb;
+void Psyz_UnderlayCB(PsyzUnderlayCB cb) { underlay_cb = cb; }
+
 static PsyzOverlayDestroyCB overlay_destroy_cb;
 PsyzOverlayDestroyCB Psyz_OverlayDestroyCB(PsyzOverlayDestroyCB cb) {
     const PsyzOverlayDestroyCB prev = overlay_destroy_cb;
