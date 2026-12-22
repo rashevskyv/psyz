@@ -218,6 +218,7 @@ static const char fragment_shader_body[] = {
     "uniform int hdOn;\n" // 1: HD primitive, 2: 16-bit texels from texHd
     "uniform vec4 hdMap;\n"   // HD rect origin and size, in page texels
     "uniform vec4 hdClamp;\n" // primitive UV box, in PNG coordinates
+    "uniform float hdBias;\n" // mip bias, below 0 is sharper
     "\n"
     "vec2 psxUV;\n"
     "uvec2 resolveTexel() {\n"
@@ -272,7 +273,8 @@ static const char fragment_shader_body[] = {
     "        hd = hdClamp.x < 0.0\n"
     "                 ? textureGrad(texHd, mod(hdUV - hdMap.xy, hdMap.zw) /\n"
     "                                  hdMap.zw, dFdx(hp), dFdy(hp))\n"
-    "                 : texture(texHd, clamp(hp, hdClamp.xy, hdClamp.zw));\n"
+    "                 : texture(texHd, clamp(hp, hdClamp.xy, hdClamp.zw),\n"
+    "                           hdBias);\n"
     "    }\n"
     // Psyz_VideoSetDarken: the target times 1 - red, a smooth darkening
     "    if (vertexColor.a < 0.25) {\n"
@@ -382,6 +384,7 @@ static GLint uniform_half_pixel = 0;
 static GLint uniform_sub_grid = 0;
 static GLint uniform_target_size = 0;
 static GLint uniform_hd_on = -1, uniform_hd_map = -1, uniform_hd_clamp = -1;
+static GLint uniform_hd_bias = -1;
 static GLint uniform_flip_y = -1;
 static GLuint vram_texture;
 static GLuint vram_fbo = 0;
@@ -476,7 +479,7 @@ static GLuint Init_SetupShader() {
 #define FX_COUNT ((int)(sizeof(screen_shaders) / sizeof(screen_shaders[0])))
 static struct {
     GLuint program; // 0 until the first use
-    GLint src_size, out_size;
+    GLint src_size, out_size, curve; // curve -1: the shader has none
     bool failed;
 } fx[FX_COUNT];
 static GLuint fx_tex, fx_fbo, fx_vao; // fx_tex: the game picture at 1x
@@ -486,6 +489,8 @@ static bool Fx_Active(void) {
     return Psyz_Shader > 0 && Psyz_Shader <= FX_COUNT &&
            !fx[Psyz_Shader - 1].failed;
 }
+
+int Psyz_ShaderOn(void) { return Fx_Active(); }
 
 static bool Fx_Build(int i) {
     const GLuint vs =
@@ -512,6 +517,7 @@ static bool Fx_Build(int i) {
     fx[i].program = program;
     fx[i].src_size = glGetUniformLocation(program, "u_src_size");
     fx[i].out_size = glGetUniformLocation(program, "u_out_size");
+    fx[i].curve = glGetUniformLocation(program, "u_curve");
     return true;
 }
 
@@ -590,6 +596,9 @@ static bool Fx_Present(
         GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screen_shaders[i].filter);
     glUniform2f(fx[i].src_size, (float)gw, (float)gh);
     glUniform2f(fx[i].out_size, (float)d.w, (float)d.h);
+    if (fx[i].curve >= 0) {
+        glUniform1f(fx[i].curve, (float)Psyz_ShaderCurve / 100.0f);
+    }
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glEnable(GL_BLEND);
     glBindVertexArray(vao);
@@ -737,6 +746,7 @@ bool InitPlatform(void) {
     uniform_hd_on = glGetUniformLocation(shader_program, "hdOn");
     uniform_hd_map = glGetUniformLocation(shader_program, "hdMap");
     uniform_hd_clamp = glGetUniformLocation(shader_program, "hdClamp");
+    uniform_hd_bias = glGetUniformLocation(shader_program, "hdBias");
     glUniform1i(glGetUniformLocation(shader_program, "texHd"), 1);
     glUniform1i(uniform_hd_on, 0);
     uniform_flip_y = glGetUniformLocation(shader_program, "flipY");
@@ -2708,6 +2718,8 @@ void Draw_FlushBuffer(void) {
         glActiveTexture(GL_TEXTURE0);
         glUniform4fv(uniform_hd_map, 1, hd_cur->map);
         glUniform4fv(uniform_hd_clamp, 1, hd_cur->clamp);
+        // a screen shader draws HD art at 1x: half a mip level keeps thin lines
+        glUniform1f(uniform_hd_bias, Fx_Active() ? -0.5f : 0.0f);
     }
     DrawRuns(vertex_buf, index_buf, n_indices);
     if (fb_index >= 0) {
@@ -2767,6 +2779,7 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
         glActiveTexture(GL_TEXTURE0);
         glUniform4fv(uniform_hd_map, 1, o->hd.map);
         glUniform4fv(uniform_hd_clamp, 1, o->hd.clamp);
+        glUniform1f(uniform_hd_bias, 0.0f);
         DrawIndices(0, o->ni);
     }
     glUniform1f(uniform_flip_y, 1.0f);

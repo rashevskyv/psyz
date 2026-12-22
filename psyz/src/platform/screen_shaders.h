@@ -237,10 +237,12 @@ static const char fx_easymode[] = {
 // libretro glsl-shaders, crt-geom.glsl.
 // Changed: ported to this head; the parameter defaults are constants (tilt 0
 // folded, no interlace, saturation 1, overscan 100 and the unused paths left
-// out); the aspect follows the picture on screen, not a fixed 4:3.
+// out); the aspect follows the picture on screen, not a fixed 4:3. The radius
+// R is 2 / u_curve; u_curve 0 takes the flat (CURVATURE off) path.
 #define FX_GEOM_COMMON                                                         \
+    "uniform float u_curve;\n"                                                 \
     "#define d 1.6\n"                                                          \
-    "#define R 2.0\n"                                                          \
+    "#define R (2.0 / u_curve)\n"                                              \
     "#define aspect vec2(1.0, u_out_size.y / u_out_size.x)\n"                  \
     "#define FIX(c) max(abs(c), 1e-5)\n"                                       \
     /* sin and cos of the tilt 0, plus the 0.001 of the original */            \
@@ -295,7 +297,7 @@ static const char fx_geom_vert[] = {
     "void main() {\n"
     "    uv = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
     "    gl_Position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);\n"
-    "    stretch = maxscale();\n"
+    "    stretch = u_curve > 0.0 ? maxscale() : vec3(0.0);\n"
     "}\n"};
 
 static const char fx_geom[] = {
@@ -313,6 +315,7 @@ static const char fx_geom[] = {
     // interpolation in linear gamma
     "#define TEX2D(c) pow(texture(u_src, (c)), vec4(CRTgamma))\n"
     "vec2 transform(vec2 coord) {\n"
+    "    if (u_curve <= 0.0) return coord;\n"
     "    coord = (coord - vec2(0.5)) * aspect * stretch.z + stretch.xy;\n"
     "    return bkwtrans(coord) / aspect + vec2(0.5);\n"
     "}\n"
@@ -378,160 +381,6 @@ static const char fx_geom[] = {
     "    o_color = vec4(mul_res, 1.0);\n"
     "}\n"};
 
-// Hyllian's xBR-lv2 Shader
-//
-// Copyright (C) 2011-2016 Hyllian - sergiogdb@gmail.com
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-// THE SOFTWARE.
-//
-// Incorporates some of the ideas from SABR shader. Thanks to Joshua Street.
-//
-// libretro glsl-shaders, xbr-lv2.glsl.
-// Changed: ported to this head; CORNER_C and the parameter defaults only
-// (no "small details" path), the vertex stage work is in the fragment shader.
-static const char fx_xbr[] = {
-    FX_HEAD
-    "#define XBR_SCALE 3.0\n"
-    "#define XBR_EQ_THRESHOLD 15.0\n"
-    "#define lv2_cf 2.0\n"
-    "const vec3 rgbw = vec3(14.352, 28.176, 5.472);\n"
-    "const vec4 delta = vec4(1.0 / XBR_SCALE);\n"
-    "const vec4 delta_l = vec4(0.5 / XBR_SCALE, 1.0 / XBR_SCALE,\n"
-    "                          0.5 / XBR_SCALE, 1.0 / XBR_SCALE);\n"
-    "const vec4 delta_u = vec4(1.0 / XBR_SCALE, 0.5 / XBR_SCALE,\n"
-    "                          1.0 / XBR_SCALE, 0.5 / XBR_SCALE);\n"
-    "const vec4 Ao = vec4(1.0, -1.0, -1.0, 1.0);\n"
-    "const vec4 Bo = vec4(1.0, 1.0, -1.0, -1.0);\n"
-    "const vec4 Co = vec4(1.5, 0.5, -0.5, 0.5);\n"
-    "const vec4 Ax = vec4(1.0, -1.0, -1.0, 1.0);\n"
-    "const vec4 Bx = vec4(0.5, 2.0, -0.5, -2.0);\n"
-    "const vec4 Cx = vec4(1.0, 1.0, -0.5, 0.0);\n"
-    "const vec4 Ay = vec4(1.0, -1.0, -1.0, 1.0);\n"
-    "const vec4 By = vec4(2.0, 0.5, -2.0, -0.5);\n"
-    "const vec4 Cy = vec4(2.0, 0.0, -1.0, 0.5);\n"
-    "const vec4 Ci = vec4(0.25, 0.25, 0.25, 0.25);\n"
-    "vec4 df(vec4 A, vec4 B) {\n"
-    "    return vec4(abs(A - B));\n"
-    "}\n"
-    "vec4 diff(vec4 A, vec4 B) {\n"
-    "    return vec4(notEqual(A, B));\n"
-    "}\n"
-    "vec4 eq(vec4 A, vec4 B) {\n"
-    "    return (step(df(A, B), vec4(XBR_EQ_THRESHOLD)));\n"
-    "}\n"
-    "vec4 neq(vec4 A, vec4 B) {\n"
-    "    return (vec4(1.0, 1.0, 1.0, 1.0) - eq(A, B));\n"
-    "}\n"
-    "vec4 wd(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h) {\n"
-    "    return (df(a, b) + df(a, c) + df(d, e) + df(d, f) + 4.0 * df(g, h));\n"
-    "}\n"
-    "float c_df(vec3 c1, vec3 c2) {\n"
-    "    vec3 t = abs(c1 - c2);\n"
-    "    return t.r + t.g + t.b;\n"
-    "}\n"
-    "void main() {\n"
-    "    vec4 edri, edr, edr_l, edr_u, px;\n"
-    "    vec4 irlv0, irlv1, irlv2l, irlv2u;\n"
-    "    vec4 fx, fx_l, fx_u;\n" // inequations of straight lines
-    "    float dx = 1.0 / u_src_size.x;\n"
-    "    float dy = 1.0 / u_src_size.y;\n"
-    "    vec4 t1 = uv.xxxy + vec4(-dx, 0.0, dx, -2.0 * dy);\n" // A1 B1 C1
-    "    vec4 t2 = uv.xxxy + vec4(-dx, 0.0, dx, -dy);\n"       //  A  B  C
-    "    vec4 t3 = uv.xxxy + vec4(-dx, 0.0, dx, 0.0);\n"       //  D  E  F
-    "    vec4 t4 = uv.xxxy + vec4(-dx, 0.0, dx, dy);\n"        //  G  H  I
-    "    vec4 t5 = uv.xxxy + vec4(-dx, 0.0, dx, 2.0 * dy);\n"  // G5 H5 I5
-    "    vec4 t6 = uv.xyyy + vec4(-2.0 * dx, -dy, 0.0, dy);\n" // A0 D0 G0
-    "    vec4 t7 = uv.xyyy + vec4(2.0 * dx, -dy, 0.0, dy);\n"  // C4 F4 I4
-    "    vec2 fp = fract(uv * u_src_size);\n"
-    "    vec3 A1 = texture(u_src, t1.xw).xyz;\n"
-    "    vec3 B1 = texture(u_src, t1.yw).xyz;\n"
-    "    vec3 C1 = texture(u_src, t1.zw).xyz;\n"
-    "    vec3 A = texture(u_src, t2.xw).xyz;\n"
-    "    vec3 B = texture(u_src, t2.yw).xyz;\n"
-    "    vec3 C = texture(u_src, t2.zw).xyz;\n"
-    "    vec3 D = texture(u_src, t3.xw).xyz;\n"
-    "    vec3 E = texture(u_src, t3.yw).xyz;\n"
-    "    vec3 F = texture(u_src, t3.zw).xyz;\n"
-    "    vec3 G = texture(u_src, t4.xw).xyz;\n"
-    "    vec3 H = texture(u_src, t4.yw).xyz;\n"
-    "    vec3 I = texture(u_src, t4.zw).xyz;\n"
-    "    vec3 G5 = texture(u_src, t5.xw).xyz;\n"
-    "    vec3 H5 = texture(u_src, t5.yw).xyz;\n"
-    "    vec3 I5 = texture(u_src, t5.zw).xyz;\n"
-    "    vec3 A0 = texture(u_src, t6.xy).xyz;\n"
-    "    vec3 D0 = texture(u_src, t6.xz).xyz;\n"
-    "    vec3 G0 = texture(u_src, t6.xw).xyz;\n"
-    "    vec3 C4 = texture(u_src, t7.xy).xyz;\n"
-    "    vec3 F4 = texture(u_src, t7.xz).xyz;\n"
-    "    vec3 I4 = texture(u_src, t7.xw).xyz;\n"
-    "    vec4 b = vec4(dot(B, rgbw), dot(D, rgbw), dot(H, rgbw), dot(F, rgbw));\n"
-    "    vec4 c = vec4(dot(C, rgbw), dot(A, rgbw), dot(G, rgbw), dot(I, rgbw));\n"
-    "    vec4 d = b.yzwx;\n"
-    "    vec4 e = vec4(dot(E, rgbw));\n"
-    "    vec4 f = b.wxyz;\n"
-    "    vec4 g = c.zwxy;\n"
-    "    vec4 h = b.zwxy;\n"
-    "    vec4 i = c.wxyz;\n"
-    "    vec4 i4 = vec4(dot(I4, rgbw), dot(C1, rgbw), dot(A0, rgbw),\n"
-    "                   dot(G5, rgbw));\n"
-    "    vec4 i5 = vec4(dot(I5, rgbw), dot(C4, rgbw), dot(A1, rgbw),\n"
-    "                   dot(G0, rgbw));\n"
-    "    vec4 h5 = vec4(dot(H5, rgbw), dot(F4, rgbw), dot(B1, rgbw),\n"
-    "                   dot(D0, rgbw));\n"
-    "    vec4 f4 = h5.yzwx;\n"
-    // the lines below which interpolation occurs
-    "    fx = (Ao * fp.y + Bo * fp.x);\n"
-    "    fx_l = (Ax * fp.y + Bx * fp.x);\n"
-    "    fx_u = (Ay * fp.y + By * fp.x);\n"
-    "    irlv0 = diff(e, f) * diff(e, h);\n"
-    "    irlv1 = (irlv0 * (neq(f, b) * neq(f, c) + neq(h, d) * neq(h, g) +\n"
-    "        eq(e, i) * (neq(f, f4) * neq(f, i4) + neq(h, h5) * neq(h, i5)) +\n"
-    "        eq(e, g) + eq(e, c)));\n"
-    "    irlv2l = diff(e, g) * diff(d, g);\n"
-    "    irlv2u = diff(e, c) * diff(b, c);\n"
-    "    vec4 fx45i = clamp((fx + delta - Co - Ci) / (2.0 * delta), 0.0, 1.0);\n"
-    "    vec4 fx45 = clamp((fx + delta - Co) / (2.0 * delta), 0.0, 1.0);\n"
-    "    vec4 fx30 = clamp((fx_l + delta_l - Cx) / (2.0 * delta_l), 0.0, 1.0);\n"
-    "    vec4 fx60 = clamp((fx_u + delta_u - Cy) / (2.0 * delta_u), 0.0, 1.0);\n"
-    "    vec4 wd1 = wd(e, c, g, i, h5, f4, h, f);\n"
-    "    vec4 wd2 = wd(h, d, i5, f, i4, b, e, i);\n"
-    "    edri = step(wd1, wd2) * irlv0;\n"
-    "    edr = step(wd1 + vec4(0.1, 0.1, 0.1, 0.1), wd2) *\n"
-    "          step(vec4(0.5, 0.5, 0.5, 0.5), irlv1);\n"
-    "    edr_l = step(lv2_cf * df(f, g), df(h, c)) * irlv2l * edr;\n"
-    "    edr_u = step(lv2_cf * df(h, c), df(f, g)) * irlv2u * edr;\n"
-    "    fx45 = edr * fx45;\n"
-    "    fx30 = edr_l * fx30;\n"
-    "    fx60 = edr_u * fx60;\n"
-    "    fx45i = edri * fx45i;\n"
-    "    px = step(df(e, f), df(e, h));\n"
-    "    vec4 maximos = max(max(fx30, fx60), max(fx45, fx45i));\n"
-    "    vec3 res1 = E;\n"
-    "    res1 = mix(res1, mix(H, F, px.x), maximos.x);\n"
-    "    res1 = mix(res1, mix(B, D, px.z), maximos.z);\n"
-    "    vec3 res2 = E;\n"
-    "    res2 = mix(res2, mix(F, B, px.y), maximos.y);\n"
-    "    res2 = mix(res2, mix(D, H, px.w), maximos.w);\n"
-    "    vec3 res = mix(res1, res2, step(c_df(E, res1), c_df(E, res2)));\n"
-    "    o_color = vec4(res, 1.0);\n"
-    "}\n"};
-
 // the order of Psyz_Shader, from 1
 static const struct {
     const char* name;
@@ -544,7 +393,6 @@ static const struct {
     {"zfast", fx_vert, fx_zfast, GL_LINEAR},
     {"easymode", fx_vert, fx_easymode, GL_NEAREST},
     {"geom", fx_geom_vert, fx_geom, GL_NEAREST},
-    {"xbr", fx_vert, fx_xbr, GL_NEAREST},
 };
 
 #endif

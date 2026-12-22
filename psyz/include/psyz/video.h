@@ -176,12 +176,30 @@ void Psyz_VideoSetLinearPresent(int on);
  * @brief Screen shader of the present, 0 (the default) for none
  *
  * The finished picture is drawn to the window through one retro shader:
- * 1 scanlines, 2 LCD grid, 3 CRT zfast, 4 CRT Easymode, 5 CRT Geom, 6 xBR.
+ * 1 scanlines, 2 LCD grid, 3 CRT zfast, 4 CRT Easymode, 5 CRT Geom.
  * Late passes and the overlay stay on top, unfiltered. HD art is drawn at
  * the game's resolution while a shader is on. Read at each present, so a
  * change acts at once. sdl3_gl only; sdl3_gpu ignores it.
  */
 extern int Psyz_Shader;
+
+/**
+ * @brief Bend of the CRT Geom shader in percent, 100 by default, 0 is flat
+ */
+extern int Psyz_ShaderCurve;
+
+/**
+ * @brief Non-zero while a screen shader draws the present (sdl3_gl only)
+ */
+int Psyz_ShaderOn(void);
+
+/**
+ * @brief Do not use the HD files whose names begin with one of the prefixes
+ *
+ * Their rects show the stock VRAM pixels. It holds for files added later too.
+ * The list is kept, not copied: it must stay valid. n = 0 hides nothing.
+ */
+void Psyz_HdTexHide(const char* const* prefixes, int n);
 
 /**
  * @brief Keep the shown frame: VSync(0) does not present while this is on

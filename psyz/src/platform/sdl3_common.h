@@ -71,6 +71,7 @@ static int pending_fullscreen = -1; // Psyz_VideoSetFullscreen before the show
 static bool present_linear = false; // Psyz_VideoSetLinearPresent
 static bool skip_present = false;   // Psyz_VideoSkipPresent
 int Psyz_Shader;                    // psyz/video.h
+int Psyz_ShaderCurve = 100;         // psyz/video.h
 
 #ifdef __SWITCH__
 // The window is the whole screen: 1280x720 handheld, 1920x1080 docked.

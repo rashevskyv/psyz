@@ -49,6 +49,7 @@ typedef struct {
     int rect, dir;
     u32 hash, clut;
     bool has_clut, failed, wide, packed;
+    bool hidden; // Psyz_HdTexHide
     char* path;
     const u8* mem; // the file bytes when linked in (Psyz_HdTexAddMem)
     size_t msize;
@@ -222,6 +223,33 @@ static bool Hd_ParseName(const char* name, HdFile* f, HdRect* r) {
 
 static int hd_dirs;
 
+// Psyz_HdTexHide: the name prefixes of the files that are not used
+static const char* const* hd_hide;
+static int hd_hide_count;
+static bool hd_hidden_hit; // the last Hd_Find passed over a hidden file
+
+static bool Hd_Hidden(const char* name) {
+    for (int i = 0; i < hd_hide_count; i++) {
+        if (!strncmp(name, hd_hide[i], strlen(hd_hide[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the list must stay valid; a repeated call with the same list costs nothing
+void Psyz_HdTexHide(const char* const* prefixes, int n) {
+    if (prefixes == hd_hide && n == hd_hide_count) {
+        return;
+    }
+    hd_hide = prefixes;
+    hd_hide_count = n;
+    for (int i = 0; i < hd_count; i++) {
+        // path is label/name
+        hd_files[i].hidden = Hd_Hidden(strrchr(hd_files[i].path, '/') + 1);
+    }
+}
+
 // one picture into the index; mem NULL: a loose file at label/name.
 // 1 added, 0 skipped (not a picture, or the key is indexed), -1 out of memory
 static int Hd_AddFile(const char* label, const char* name, const u8* mem,
@@ -277,6 +305,7 @@ static int Hd_AddFile(const char* label, const char* name, const u8* mem,
     f.dir = hd_dirs;
     f.mem = mem;
     f.msize = msize;
+    f.hidden = Hd_Hidden(strrchr(f.path, '/') + 1);
     hd_files[hd_count++] = f;
     return 1;
 }
@@ -692,10 +721,15 @@ static bool Hd_Wide(void) {
 static HdFile* Hd_Find(int ri, u32 hash, long long clut) {
     HdFile *plain = NULL, *wide_f = NULL;
     int wide = -1;
+    hd_hidden_hit = false;
     for (int i = 0; i < hd_count; i++) {
         HdFile* o = &hd_files[i];
         if (o->rect != ri || o->hash != hash || o->failed ||
             (clut >= 0 && o->has_clut && o->clut != (u32)clut)) {
+            continue;
+        }
+        if (o->hidden) {
+            hd_hidden_hit = true;
             continue;
         }
         if (!o->wide) {
@@ -986,6 +1020,7 @@ static void Hd_EndFrame(void) {
             HdFile* f = &hd_files[i];
             // every palette of the picture (the palette cycles), one format
             if (f->rect == ri && f->hash == r->hash && !f->tex && !f->failed &&
+                !f->hidden &&
                 f->packed == best->packed && f->wide == best->wide &&
                 !SDL_GetAtomicInt(&f->decoding)) {
                 Hd_Load(f, true);
@@ -1081,7 +1116,9 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
         }
         HdFile* f = Hd_Find(ri, r->hash, clut_hash);
         if (!f) {
-            Hd_LogMiss(ri, r->hash, clut_hash);
+            if (!hd_hidden_hit) {
+                Hd_LogMiss(ri, r->hash, clut_hash);
+            }
             continue;
         }
         if (!Hd_Load(f, hd_on == 2)) {
