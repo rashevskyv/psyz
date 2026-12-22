@@ -176,7 +176,8 @@ void Psyz_VideoSetLinearPresent(int on);
  * @brief Screen shader of the present, 0 (the default) for none
  *
  * The finished picture is drawn to the window through one retro shader:
- * 1 scanlines, 2 LCD grid, 3 CRT zfast, 4 CRT Easymode, 5 CRT Geom.
+ * 1 scanlines, 2 LCD grid, 3 CRT zfast, 4 CRT Easymode, 5 CRT Geom,
+ * PSYZ_SHADER_PRESET the RetroArch preset of Psyz_ShaderPreset.
  * Late passes and the overlay stay on top, unfiltered. HD art is drawn at
  * the game's resolution while a shader is on. Read at each present, so a
  * change acts at once. sdl3_gl only; sdl3_gpu ignores it.
@@ -192,6 +193,39 @@ extern int Psyz_ShaderCurve;
  * @brief Non-zero while a screen shader draws the present (sdl3_gl only)
  */
 int Psyz_ShaderOn(void);
+
+/**
+ * @brief The value of Psyz_Shader that runs the RetroArch preset
+ */
+#define PSYZ_SHADER_PRESET 6
+
+/**
+ * @brief A "#pragma parameter" of a preset's shaders; value is writable
+ */
+typedef struct {
+    char id[64];
+    char desc[64];
+    float value, def, min, max, step;
+} PsyzShaderParam;
+
+/**
+ * @brief The RetroArch .glslp preset of PSYZ_SHADER_PRESET (sdl3_gl only)
+ *
+ * The strings are copied. second runs on top of first, "" for none. params is
+ * "ID=value;ID=value", laid over the preset's own values after a load. The
+ * load runs at the next present; "" as first: nothing to run.
+ */
+void Psyz_ShaderPreset(
+    const char* first, const char* second, const char* params);
+
+/** @brief Parameters of the loaded preset */
+int Psyz_ShaderParamCount(void);
+
+/** @brief Parameter i, NULL outside 0..count-1 */
+PsyzShaderParam* Psyz_ShaderParam(int i);
+
+/** @brief Why the preset does not run; "" when it runs or is not loaded yet */
+const char* Psyz_ShaderError(void);
 
 /**
  * @brief Do not use the HD files whose names begin with one of the prefixes

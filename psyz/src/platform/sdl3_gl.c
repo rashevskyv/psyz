@@ -485,7 +485,83 @@ static struct {
 static GLuint fx_tex, fx_fbo, fx_vao; // fx_tex: the game picture at 1x
 static int fx_w, fx_h;
 
+// the RetroArch preset (PSYZ_SHADER_PRESET): what is asked for, and whether
+// Glslp_Load has run for it (also a failed one: no retry every frame)
+#include "glslp.h"
+_Static_assert(PSYZ_SHADER_PRESET == FX_COUNT + 1, "the preset value");
+static char preset_path[2][GLSLP_PATH], preset_params[1024];
+static bool preset_held, preset_changed;
+
+void Psyz_ShaderPreset(
+    const char* first, const char* second, const char* params) {
+    if (strcmp(preset_path[0], first) || strcmp(preset_path[1], second)) {
+        snprintf(preset_path[0], sizeof(preset_path[0]), "%s", first);
+        snprintf(preset_path[1], sizeof(preset_path[1]), "%s", second);
+        preset_changed = true;
+    }
+    snprintf(preset_params, sizeof(preset_params), "%s", params);
+}
+
+int Psyz_ShaderParamCount(void) {
+    return preset_held && !preset_changed ? Glslp_ParamCount() : 0;
+}
+
+PsyzShaderParam* Psyz_ShaderParam(int i) { return Glslp_Param(i); }
+
+const char* Psyz_ShaderError(void) {
+    return preset_held && !preset_changed ? Glslp_Error() : "";
+}
+
+// "ID=value;ID=value" over the loaded values; a hand edit may hold anything
+static void Fx_PresetParams(void) {
+    for (const char* p = preset_params; *p;) {
+        const size_t n = strcspn(p, ";");
+        const char* eq = memchr(p, '=', n);
+        char* end = NULL;
+        const float v = eq ? (float)SDL_strtod(eq + 1, &end) : 0;
+        if (eq && end != eq + 1 && end == p + n && v == v) {
+            for (int i = 0; i < Glslp_ParamCount(); i++) {
+                PsyzShaderParam* q = Glslp_Param(i);
+                if (strlen(q->id) == (size_t)(eq - p) &&
+                    !memcmp(q->id, p, eq - p)) {
+                    q->value = v < q->min ? q->min : v > q->max ? q->max : v;
+                }
+            }
+        }
+        p += n + (p[n] != 0);
+    }
+}
+
+static void Fx_PresetFree(void) {
+    if (preset_held) {
+        Glslp_Free();
+        preset_held = false;
+    }
+}
+
+// at each present: load or free the preset as the settings are now
+static void Fx_PresetSync(void) {
+    if (Psyz_Shader != PSYZ_SHADER_PRESET || !preset_path[0][0]) {
+        Fx_PresetFree();
+        return;
+    }
+    if (preset_held && !preset_changed) {
+        return;
+    }
+    preset_held = true;
+    preset_changed = false;
+    if (!Glslp_Load(preset_path[0], preset_path[1])) {
+        ERRORF("shader preset %s %s: %s", preset_path[0], preset_path[1],
+               Glslp_Error());
+        return;
+    }
+    Fx_PresetParams();
+}
+
 static bool Fx_Active(void) {
+    if (Psyz_Shader == PSYZ_SHADER_PRESET) {
+        return glslp.npass && !glslp.broken;
+    }
     return Psyz_Shader > 0 && Psyz_Shader <= FX_COUNT &&
            !fx[Psyz_Shader - 1].failed;
 }
@@ -557,6 +633,9 @@ static bool Fx_Present(
         d.w <= 0 || d.h <= 0) {
         return false;
     }
+    if (Psyz_Shader == PSYZ_SHADER_PRESET) {
+        return Glslp_Present(src_fbo, s, gw, gh, d);
+    }
     const int i = Psyz_Shader - 1;
     GLint texture, program, vao, vp[4];
     glActiveTexture(GL_TEXTURE0);
@@ -609,6 +688,7 @@ static bool Fx_Present(
 }
 
 static void Fx_Reset(void) {
+    Fx_PresetFree();
     for (int i = 0; i < FX_COUNT; i++) {
         if (fx[i].program) {
             glDeleteProgram(fx[i].program);
@@ -1324,6 +1404,7 @@ static void PlatformBackend_Present(void) {
         return;
     }
     const Uint64 present_t0 = SDL_GetPerformanceCounter();
+    Fx_PresetSync();
 
     VideoLayout layout = ResolveVideoLayout();
     const bool native_present =
