@@ -1985,14 +1985,20 @@ static void Fx_Warm(void) {
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
 
-    // Each screen shader presents a small black picture, as in play: all its
-    // passes and target formats, and no list of them here. The first present
-    // draws over the window.
+    // Each screen shader presents a black 256x240 picture to the window, as in
+    // play: all its passes and target formats, and no list of them here. The
+    // sizes are those of the first frame, so size caches stay good for it.
+    GLfloat clear[4];
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    WndSize win;
+    SDL_GetWindowSizeInPixels(sdl3_window, &win.w, &win.h);
+    const SDL_Rect dst =
+        FitGameToWindow(GetCurrentGameAspectRatio(256, 240), win);
     GLuint tex, fbo;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                 NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 240, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(
@@ -2000,10 +2006,9 @@ static void Fx_Warm(void) {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    const SDL_Rect small = {0, 0, 8, 8};
     for (int i = 0; i < FX_COUNT; i++) {
         Psyz_Shader = i + 1;
-        Fx_Present(fbo, small, 8, 8, small);
+        Fx_Present(fbo, (SDL_Rect){0, 0, 256, 240}, 256, 240, dst);
     }
     Psyz_Shader = shader;
 
@@ -2022,6 +2027,7 @@ static void Fx_Warm(void) {
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBindTexture(GL_TEXTURE_2D, texture);
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
     glActiveTexture(unit);
     glViewport(vp[0], vp[1], vp[2], vp[3]);
     if (scissor) {
