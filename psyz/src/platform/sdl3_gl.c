@@ -1399,6 +1399,63 @@ static void PlatformBackend_SkipPresent(void) {
     }
 }
 
+// Test aid for the PC: PSYZ_FRAME_HASH=<file> writes one line per shown frame,
+// "<frame> <w>x<h> <FNV-1a of the window pixels>", to compare two builds over
+// one replay. PSYZ_FRAME_DUMP=<step>,<dir> also writes each step-th frame as
+// <dir>/<frame>.ppm.
+#if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+static void FrameHash(int w, int h) {
+    static FILE* out;
+    static const char* dir;
+    static int step, state; // state 0: not read yet, 1: off, 2: on
+    static unsigned frame;
+    if (!state) {
+        const char* path = SDL_getenv("PSYZ_FRAME_HASH");
+        const char* dump = SDL_getenv("PSYZ_FRAME_DUMP");
+        out = path ? fopen(path, "w") : NULL;
+        state = out ? 2 : 1;
+        if (dump && (step = atoi(dump)) > 0 && (dir = strchr(dump, ','))) {
+            dir++;
+        }
+    }
+    if (state == 1 || w <= 0 || h <= 0) {
+        return;
+    }
+    u8* px = malloc((size_t)w * h * 4);
+    if (!px) {
+        return;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    Uint64 hash = 14695981039346656037ull;
+    for (size_t i = 0; i < (size_t)w * h * 4; i++) {
+        if ((i & 3) != 3) { // the window alpha has no meaning
+            hash = (hash ^ px[i]) * 1099511628211ull;
+        }
+    }
+    fprintf(out, "%u %dx%d %016llx\n", frame, w, h, (unsigned long long)hash);
+    fflush(out);
+    if (dir && frame % (unsigned)step == 0) {
+        char name[512];
+        snprintf(name, sizeof(name), "%s/%06u.ppm", dir, frame);
+        FILE* f = fopen(name, "wb");
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", w, h);
+            for (int y = h - 1; y >= 0; y--) {
+                for (int x = 0; x < w; x++) {
+                    fwrite(px + ((size_t)y * w + x) * 4, 1, 3, f);
+                }
+            }
+            fclose(f);
+        }
+    }
+    free(px);
+    frame++;
+}
+#else
+#define FrameHash(w, h) ((void)0)
+#endif
+
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
@@ -1510,6 +1567,7 @@ static void PlatformBackend_Present(void) {
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
+    FrameHash(win.w, win.h);
     const Uint64 fin0 = SDL_GetPerformanceCounter();
     glFinish(); // fix: black screen on Windows+Nvidia
     finish_time = SDL_GetPerformanceCounter();
