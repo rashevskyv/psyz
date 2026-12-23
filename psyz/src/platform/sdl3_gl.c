@@ -1972,6 +1972,8 @@ static void Draw_InitBuffer() {
 static void Fx_Warm(void) {
     const Uint64 t0 = SDL_GetPerformanceCounter();
     const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    const int shader = Psyz_Shader;
     GLint draw_fbo, read_fbo, program, vao, vbo, unit, texture, vp[4];
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
@@ -1983,33 +1985,30 @@ static void Fx_Warm(void) {
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
 
-    GLuint tex[2], fbo; // the 1x1 target and the 1x1 source
-    glGenTextures(2, tex);
-    for (int i = 0; i < 2; i++) {
-        glBindTexture(GL_TEXTURE_2D, tex[i]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, NULL);
-    }
+    // Each screen shader presents a small black picture, as in play: all its
+    // passes and target formats, and no list of them here. The first present
+    // draws over the window.
+    GLuint tex, fbo;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 NULL);
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(
-        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
-    glViewport(0, 0, 1, 1);
+        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     glDisable(GL_SCISSOR_TEST);
-
-    if (!fx_vao) {
-        glGenVertexArrays(1, &fx_vao);
-    }
-    glBindVertexArray(fx_vao);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const SDL_Rect small = {0, 0, 8, 8};
     for (int i = 0; i < FX_COUNT; i++) {
-        if (!fx[i].program && !Fx_Build(i)) {
-            fx[i].failed = true;
-            continue;
-        }
-        glUseProgram(fx[i].program);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        Psyz_Shader = i + 1;
+        Fx_Present(fbo, small, 8, 8, small);
     }
+    Psyz_Shader = shader;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glViewport(0, 0, 1, 1);
     if (VAO == -1) {
         Draw_InitBuffer();
     }
@@ -2028,8 +2027,13 @@ static void Fx_Warm(void) {
     if (scissor) {
         glEnable(GL_SCISSOR_TEST);
     }
+    if (blend) {
+        glEnable(GL_BLEND);
+    } else {
+        glDisable(GL_BLEND);
+    }
     glDeleteFramebuffers(1, &fbo);
-    glDeleteTextures(2, tex);
+    glDeleteTextures(1, &tex);
     INFOF("shaders built and drawn once in %.0f ms",
           GetElapsedMicroseconds(t0, SDL_GetPerformanceCounter()) / 1000.0);
 }
