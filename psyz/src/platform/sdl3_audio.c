@@ -12,6 +12,11 @@ int Psyz_AudioBalance; // sotn.ini audio_balance
 static SDL_AudioStream* sdl_stream;
 static SDL_Mutex* mutex;
 static Uint64 cb_slowest_ns; // the longest callback, the lock wait included
+static Uint64 cb_window_ns;  // the same for Psyz_AudioPerf
+static int cb_core = -1;     // Switch: the core of the last callback
+#ifdef __SWITCH__
+unsigned svcGetCurrentProcessorNumber(void); // libnx switch/kernel/svc.h
+#endif
 static PsyzAudioTest audio_test; // under the mutex
 
 void Psyz_AudioTest(int channel, int signal, int level_db, int duration_ms) {
@@ -28,6 +33,13 @@ unsigned Psyz_AudioSlowestCallbackUs(void) {
     unsigned us = (unsigned)(cb_slowest_ns / 1000);
     cb_slowest_ns = 0;
     return us;
+}
+
+// For perf.log, apart from the maximum above that the CD code reads and clears
+void Psyz_AudioPerf(unsigned* slowest_us, int* core) {
+    *slowest_us = (unsigned)(cb_window_ns / 1000);
+    cb_window_ns = 0;
+    *core = cb_core;
 }
 
 // Audio callback: SDL pulls audio from the SPU via this callback.
@@ -62,6 +74,10 @@ static void SDLCALL audio_callback(void* userdata, SDL_AudioStream* stream,
     }
     t0 = SDL_GetTicksNS() - t0;
     cb_slowest_ns = t0 > cb_slowest_ns ? t0 : cb_slowest_ns;
+    cb_window_ns = t0 > cb_window_ns ? t0 : cb_window_ns;
+#ifdef __SWITCH__
+    cb_core = (int)svcGetCurrentProcessorNumber();
+#endif
     SDL_UnlockMutex(mutex);
 }
 

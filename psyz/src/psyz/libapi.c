@@ -32,6 +32,14 @@ static ControllerPort ports[2] = {
      }},
 };
 
+// Psyz_VSyncTimes
+static unsigned long long vsync_pads_us, vsync_vblank_us;
+void Psyz_VSyncTimes(unsigned* pads_us, unsigned* vblank_us) {
+    *pads_us = (unsigned)vsync_pads_us;
+    *vblank_us = (unsigned)vsync_vblank_us;
+    vsync_pads_us = vsync_vblank_us = 0;
+}
+
 static int pads_sampled = 0; // avoid more than one input polling per frame
 static char* pad_buffers[2];
 static int pad_buffer_lens[2];
@@ -66,10 +74,14 @@ int VSync(int mode) {
     if (g_PsyzVsyncCb) {
         g_PsyzVsyncCb();
     }
+    const uint32_t t0 = Psyz_OsNowUs(); // wraps: subtract as u32
     ReadPadsOnVsync(); // this is done on vsync by the BIOS
+    const uint32_t t1 = Psyz_OsNowUs();
     for (; n > 0; n--) {
         Psyz_KernelVBlank();
     }
+    vsync_pads_us += (uint32_t)(t1 - t0);
+    vsync_vblank_us += (uint32_t)(Psyz_OsNowUs() - t1);
     return elapsed;
 }
 

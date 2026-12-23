@@ -7,6 +7,7 @@
  */
 
 #include <psyz/types.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -593,6 +594,82 @@ int Psyz_VideoSetLate(int on);
  * @return 1; 0 outside a late pass, nothing changes then
  */
 int Psyz_VideoSetLateScreen(int scale, int x, int y);
+
+/** Passes of Psyz_PresentTimes.gpu_us, in frame order */
+typedef enum {
+    PSYZ_GPU_GAME,    /**< end of a present to the next one: may hold idle */
+    PSYZ_GPU_PICTURE, /**< the blit or screen shader, HD over, late pass */
+    PSYZ_GPU_MAP,     /**< the underlay */
+    PSYZ_GPU_REST,    /**< screen late pass and overlay */
+    PSYZ_GPU_PASSES
+} PsyzGpuPass;
+
+/**
+ * @brief What the presents did since the previous Psyz_PresentTimes call
+ *
+ * Times in microseconds of CPU time, summed over those presents (a game frame
+ * has none, one or several). The fields from gpu_timer on are the state of
+ * the last present.
+ */
+typedef struct {
+    unsigned presents;
+    float acquire_us;  /**< the first call on the window */
+    float picture_us;  /**< blit or screen shader, HD over, late pass */
+    float underlay_us;
+    float overlay_us;
+    float finish_us;   /**< glFinish */
+    float swap_us;
+    float limit_us;    /**< frame limiter sleeps */
+    float events_us;   /**< the event pump of VSync() */
+    float input_us;    /**< first pad read to the end of the swap, 0: none */
+    float load_us;     /**< Draw_LoadImage */
+    float buffer_us;   /**< glBufferSubData of the flushes */
+    float sync_us;     /**< blocked in Draw_ExequeSync */
+    unsigned loads, load_bytes, flushes;
+    float store_us;    /**< time in StoreImage (VRAM readbacks) */
+    unsigned stores;   /**< StoreImage calls */
+    float gpu_us[PSYZ_GPU_PASSES];  /**< sum of the results that came in */
+    unsigned gpu_n[PSYZ_GPU_PASSES]; /**< how many; they lag some frames */
+    int gpu_timer;   /**< 0 none, 1 timer query, 2 serial glFinish samples */
+    int gpu_barrier; /**< Switch: glMemoryBarrier found */
+    float gpu_ratio; /**< wall time / query time, from the calibration */
+    float gpu_measured; /**< calibration wall/query; used only if 0.5..4 */
+    int finish;      /**< 1: glFinish ran before the swap */
+    int internal_res, canvas_w, canvas_h, window_w, window_h;
+    int shader; /**< Psyz_Shader, 0 when no shader draws */
+    const char* gl_renderer;
+    const char* gl_version;
+} PsyzPresentTimes;
+
+void Psyz_PresentTimes(PsyzPresentTimes* out);
+
+/**
+ * @brief Time in VSync() after its callback since the previous call, in
+ * microseconds: the pad poll, and the kernel VBlank (VSyncHandler, sound)
+ */
+void Psyz_VSyncTimes(unsigned* pads_us, unsigned* vblank_us);
+
+/**
+ * @brief glFinish before the swap (default on)
+ *
+ * Off takes effect on the Switch only, and only under driver VSync: a run
+ * without a limit (replay, rewind) needs the glFinish.
+ */
+void Psyz_VideoSetFinish(bool on);
+
+/**
+ * @brief GPU time of the passes: 0 off, 1 timer queries, 2 also sampled
+ * glFinish pairs where the driver has no timer (a benchmark)
+ */
+void Psyz_GpuTimers(bool on);
+
+/**
+ * @brief Measure the timer query against the wall clock, once
+ *
+ * Draws into an own texture for at least 20 ms and leaves the GL state as it
+ * was. Needs the window; does nothing without a timer query.
+ */
+void Psyz_GpuTimerCalibrate(void);
 
 #ifdef __cplusplus
 }

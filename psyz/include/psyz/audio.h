@@ -241,6 +241,12 @@ static inline void Psyz_AudioTestRender(PsyzAudioTest* t, short* buf,
     }
 }
 
+/**
+ * @brief The longest audio callback since the last call of this function, and
+ * the CPU core of the last one (Switch, else -1), for a performance log
+ */
+void Psyz_AudioPerf(unsigned* slowest_us, int* core);
+
 #ifdef __cplusplus
 }
 #endif

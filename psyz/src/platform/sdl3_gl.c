@@ -31,6 +31,23 @@
 static bool Fx_Active(void); // the screen shader, hdtex.h asks
 #include "hdtex.h"
 
+static PsyzPresentTimes pt; // what Psyz_PresentTimes reads and clears
+static bool want_finish = true; // Psyz_VideoSetFinish
+
+static float Pt_Us(Uint64 from) {
+    return (float)GetElapsedMicroseconds(from, SDL_GetPerformanceCounter());
+}
+
+void Psyz_VideoSetFinish(bool on) { want_finish = on; }
+
+void Psyz_PresentTimes(PsyzPresentTimes* out) {
+    pt.limit_us = (float)GetElapsedMicroseconds(0, pt_limit);
+    pt.events_us = (float)GetElapsedMicroseconds(0, pt_events);
+    *out = pt;
+    memset(&pt, 0, offsetof(PsyzPresentTimes, gpu_timer));
+    pt_limit = pt_events = 0;
+}
+
 // Psyz_HdTexEnable(2): each HD primitive of the frame is drawn again at
 // present, into the window at the output resolution, over the canvas (which
 // keeps its own resolution, so the PNG would lose its pixels there).
@@ -1456,11 +1473,297 @@ static void FrameHash(int w, int h) {
 #define FrameHash(w, h) ((void)0)
 #endif
 
+// GPU time per pass (Psyz_PresentTimes). One GL_TIME_ELAPSED query can be
+// active at a time, so the passes follow each other. The results are read
+// after the swap, some frames later, and never waited for.
+#define GPU_TIME_ELAPSED 0x88BF // core in 3.3, EXT_disjoint_timer_query in ES
+#define GPU_RING 8
+#define GPU_SERIAL_EVERY 8
+static struct {
+    GLuint q[GPU_RING][PSYZ_GPU_PASSES];
+    bool pending[GPU_RING][PSYZ_GPU_PASSES];
+    unsigned slot, frame;
+    int active; // pass + 1 of the open query, 0: none
+    bool mode;  // Psyz_GpuTimers
+    int state;  // 0 not probed, 1 queries work, 2 no timer
+    // the calibration, kept over Gpu_Reset
+    float ratio;  // 0 before it
+    bool rejected; // the ratio says the queries do not cover the draws
+} gpu;
+
+#ifdef __SWITCH__
+// nouveau stamps TIME_ELAPSED before pixel shading: without a barrier a pass
+// of one heavy draw reads near 0. ES 3.1, and the context asks for 3.0
+#define GPU_BARRIER_BIT 0x00000400 // GL_FRAMEBUFFER_BARRIER_BIT
+static void (*gpu_barrier)(GLbitfield);
+#endif
+
+static void Gpu_FindBarrier(void) {
+#ifdef __SWITCH__
+    if (!gpu_barrier && sdl3_window) {
+        GLint major = 0, minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (major * 10 + minor >= 31) {
+            gpu_barrier =
+                (void (*)(GLbitfield))SDL_GL_GetProcAddress("glMemoryBarrier");
+        }
+    }
+    pt.gpu_barrier = gpu_barrier != NULL;
+#endif
+}
+
+static void Gpu_Barrier(void) {
+#ifdef __SWITCH__
+    if (gpu_barrier) {
+        gpu_barrier(GPU_BARRIER_BIT);
+    }
+#endif
+}
+
+static void Gpu_Detect(void) {
+    if (gpu.state || !sdl3_window) {
+        return;
+    }
+    bool usable = !gpu.rejected;
+#ifdef __SWITCH__
+    Gpu_FindBarrier();
+    usable = usable && gpu_barrier;
+#endif
+    if (!usable) {
+        gpu.state = 2;
+        return;
+    }
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    glGenQueries(GPU_RING * PSYZ_GPU_PASSES, &gpu.q[0][0]);
+    glBeginQuery(GPU_TIME_ELAPSED, gpu.q[0][0]);
+    gpu.state = glGetError() == GL_NO_ERROR ? 1 : 2;
+    if (gpu.state == 1) {
+        glEndQuery(GPU_TIME_ELAPSED);
+    } else {
+        glDeleteQueries(GPU_RING * PSYZ_GPU_PASSES, &gpu.q[0][0]);
+    }
+}
+
+// without a timer: the GPU time since `from`, as a glFinish sees it
+static void Gpu_Serial(int pass, Uint64 from) {
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    glFinish();
+    pt.finish_us += Pt_Us(t0);
+    pt.gpu_us[pass] += Pt_Us(from);
+    pt.gpu_n[pass]++;
+}
+
+// ends the open pass and starts `pass`, -1: none
+static void Gpu_Pass(int pass) {
+    // a late result keeps its query: that pass is not measured this time
+    const bool begin = pass >= 0 && gpu.mode && gpu.state == 1 &&
+                       !gpu.pending[gpu.slot][pass];
+    // before a query ends, and before one begins after unmeasured work
+    if (gpu.active || begin) {
+        Gpu_Barrier();
+    }
+    if (gpu.active) {
+        glEndQuery(GPU_TIME_ELAPSED);
+        gpu.pending[gpu.slot][gpu.active - 1] = true;
+        gpu.active = 0;
+    }
+    if (begin) {
+        glBeginQuery(GPU_TIME_ELAPSED, gpu.q[gpu.slot][pass]);
+        gpu.active = pass + 1;
+    }
+}
+
+// after the swap: the next slot, and the results that are at least 3 presents
+// old (asking about a newer one can make a driver submit early)
+static void Gpu_Collect(void) {
+    gpu.frame++;
+    if (!gpu.mode) {
+        return;
+    }
+    Gpu_Detect();
+    if (gpu.state != 1) {
+        return;
+    }
+    gpu.slot = (gpu.slot + 1) % GPU_RING;
+    for (int age = GPU_RING; age >= 3; age--) {
+        const unsigned s = (gpu.slot + GPU_RING - age) % GPU_RING;
+        for (int p = 0; p < PSYZ_GPU_PASSES; p++) {
+            GLuint ready = 0, ns = 0;
+            if (!gpu.pending[s][p]) {
+                continue;
+            }
+            glGetQueryObjectuiv(gpu.q[s][p], GL_QUERY_RESULT_AVAILABLE, &ready);
+            if (!ready) {
+                continue;
+            }
+            glGetQueryObjectuiv(gpu.q[s][p], GL_QUERY_RESULT, &ns);
+            pt.gpu_us[p] += ns * (gpu.ratio > 0 ? gpu.ratio : 1) / 1000;
+            pt.gpu_n[p]++;
+            gpu.pending[s][p] = false;
+        }
+    }
+}
+
+// the context goes away: the query names go with it
+static void Gpu_Reset(void) {
+    const bool mode = gpu.mode, rejected = gpu.rejected;
+    const float ratio = gpu.ratio;
+    Gpu_Pass(-1);
+    if (gpu.state == 1) {
+        glDeleteQueries(GPU_RING * PSYZ_GPU_PASSES, &gpu.q[0][0]);
+    }
+    memset(&gpu, 0, sizeof(gpu));
+    gpu.mode = mode;
+    gpu.ratio = ratio;
+    gpu.rejected = rejected;
+}
+
+void Psyz_GpuTimers(bool on) {
+    Gpu_FindBarrier();
+    if (on && !gpu.mode) {
+        memset(gpu.pending, 0, sizeof(gpu.pending)); // old results: drop
+    }
+    gpu.mode = on; // the open query ends at the next present
+}
+
+// what PsyzPresentTimes.gpu_timer reports
+static int Gpu_TimerKind(void) {
+    return !gpu.mode ? 0 : gpu.state == 1 ? 1 : 2;
+}
+
+void Psyz_GpuTimerCalibrate(void) {
+    // heavy pixels, few draws: a timer that does not wait for them shows
+    static const char body[] =
+        "out vec4 o_color;\n"
+        "void main() {\n"
+        "    vec2 v = gl_FragCoord.xy * 0.001;\n"
+        "    for (int i = 0; i < 64; i++) v = sin(v.yx * 1.7 + 0.3);\n"
+        "    o_color = vec4(v, 0.0, 0.5);\n"
+        "}\n";
+    enum { W = 1280, H = 720 };
+    Gpu_Detect();
+    pt.gpu_timer = Gpu_TimerKind();
+    pt.gpu_ratio = gpu.ratio > 0 ? gpu.ratio : 1;
+    if (gpu.state != 1 || gpu.ratio > 0) {
+        return;
+    }
+    const int open = gpu.active;
+    Gpu_Pass(-1);
+    GLint fbo, program, vao, tex, vp[4];
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLint bf[4];
+    glGetIntegerv(GL_BLEND_SRC_RGB, &bf[0]);
+    glGetIntegerv(GL_BLEND_DST_RGB, &bf[1]);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &bf[2]);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &bf[3]);
+
+    const GLuint vs = Init_CompileShader(fx_vert, GL_VERTEX_SHADER);
+    const GLuint fs = Init_CompileShader(body, GL_FRAGMENT_SHADER);
+    const GLuint own_program = glCreateProgram();
+    glAttachShader(own_program, vs);
+    glAttachShader(own_program, fs);
+    glLinkProgram(own_program);
+    GLuint own_tex, own_fbo, own_vao, query;
+    glGenTextures(1, &own_tex);
+    glBindTexture(GL_TEXTURE_2D, own_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &own_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, own_fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, own_tex, 0);
+    glGenVertexArrays(1, &own_vao);
+    glBindVertexArray(own_vao);
+    glUseProgram(own_program);
+    glViewport(0, 0, W, H);
+    // blended: a driver must not skip the draws under the last one
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_SCISSOR_TEST);
+    glGenQueries(1, &query);
+    // not measured: a driver may compile the shader and make the texture at
+    // the first draw, which the clock sees and the query does not
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    float measured = 0;
+    for (int draws = 1;; draws *= 2) {
+        glFinish();
+        const Uint64 t0 = SDL_GetPerformanceCounter();
+        Gpu_Barrier();
+        glBeginQuery(GPU_TIME_ELAPSED, query);
+        for (int i = 0; i < draws; i++) {
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        Gpu_Barrier();
+        glEndQuery(GPU_TIME_ELAPSED);
+        glFinish();
+        const float us = Pt_Us(t0);
+        GLuint ns = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &ns);
+        if (us >= 20000 || draws >= 64) {
+            measured = ns ? us * 1000 / ns : 0;
+            break;
+        }
+    }
+#ifdef __SWITCH__
+    // Tegra ticks are 625/384 ns: anything else, the wait is missing
+    gpu.rejected = measured < 1.5f || measured > 1.8f;
+    gpu.ratio = gpu.rejected ? 1 : measured;
+#else
+    // far from 1, the query did not cover the draws (llvmpipe): raw values
+    gpu.ratio = measured > 0.5f && measured < 4 ? measured : 1;
+#endif
+    pt.gpu_ratio = gpu.ratio;
+    pt.gpu_measured = measured;
+    if (gpu.rejected) {
+        glDeleteQueries(GPU_RING * PSYZ_GPU_PASSES, &gpu.q[0][0]);
+        gpu.state = 2;
+        pt.gpu_timer = Gpu_TimerKind();
+    }
+    glDeleteQueries(1, &query);
+    glDeleteVertexArrays(1, &own_vao);
+    glDeleteFramebuffers(1, &own_fbo);
+    glDeleteTextures(1, &own_tex);
+    glDeleteProgram(own_program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glUseProgram(program);
+    glBindVertexArray(vao);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glBlendFuncSeparate(bf[0], bf[1], bf[2], bf[3]);
+    if (!blend) {
+        glDisable(GL_BLEND);
+    }
+    if (scissor) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+    if (open) {
+        Gpu_Pass(open - 1);
+    }
+}
+
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
     const Uint64 present_t0 = SDL_GetPerformanceCounter();
+    // without a timer query: every 8th present, each pass ends in a glFinish
+    const bool serial =
+        gpu.mode && gpu.state == 2 && gpu.frame % GPU_SERIAL_EVERY == 0;
+    if (serial) { // the game pass: the GPU work still left at present
+        Gpu_Serial(PSYZ_GPU_GAME, present_t0);
+    }
+    Gpu_Pass(PSYZ_GPU_PICTURE);
     Fx_PresetSync();
 
     VideoLayout layout = ResolveVideoLayout();
@@ -1517,7 +1820,10 @@ static void PlatformBackend_Present(void) {
 
     glViewport(0, 0, win.w, win.h);
     glClearColor(0, 0, 0, 1);
+    const Uint64 acquire_t0 = SDL_GetPerformanceCounter();
     glClear(GL_COLOR_BUFFER_BIT);
+    pt.acquire_us += Pt_Us(acquire_t0);
+    const Uint64 picture_t0 = SDL_GetPerformanceCounter();
 
     if (native_present) {
         if (fb_index >= 0) {
@@ -1560,20 +1866,67 @@ static void PlatformBackend_Present(void) {
     if (fb_index < 0) {
         hd_over_count = 0;
     }
+    pt.picture_us += Pt_Us(picture_t0);
+    if (serial) {
+        Gpu_Serial(PSYZ_GPU_PICTURE, picture_t0);
+    }
+    Gpu_Pass(PSYZ_GPU_MAP);
+    const Uint64 underlay_t0 = SDL_GetPerformanceCounter();
     if (underlay_cb) {
         underlay_cb(win.w, win.h);
     }
+    pt.underlay_us += Pt_Us(underlay_t0);
+    if (serial) {
+        Gpu_Serial(PSYZ_GPU_MAP, underlay_t0);
+    }
+    Gpu_Pass(PSYZ_GPU_REST);
+    const Uint64 overlay_t0 = SDL_GetPerformanceCounter();
     Late_DrawScreen(win.w, win.h);
     if (overlay_frame_cb) {
         overlay_frame_cb();
     }
+    pt.overlay_us += Pt_Us(overlay_t0);
     FrameHash(win.w, win.h);
+    if (serial) {
+        Gpu_Serial(PSYZ_GPU_REST, overlay_t0);
+    }
+    Gpu_Pass(-1);
+    bool finish = true;
+#ifdef __SWITCH__
+    // the swap queues the buffer behind its GPU work; only a run without a
+    // limit needs the CPU to wait for it
+    finish = want_finish || !use_driver_vsync;
+#endif
     const Uint64 fin0 = SDL_GetPerformanceCounter();
-    glFinish(); // fix: black screen on Windows+Nvidia
-    finish_time = SDL_GetPerformanceCounter();
+    if (finish) {
+        glFinish(); // fix: black screen on Windows+Nvidia
+        pt.finish_us += Pt_Us(fin0);
+    }
+    finish_time = SDL_GetPerformanceCounter(); // without it: before the swap
     SDL_GL_SwapWindow(sdl3_window);
-    Hd_StatsFrame(present_t0, last_frame_time, fin0, finish_time,
-                  SDL_GetPerformanceCounter(), internal_res);
+    const Uint64 swap_t1 = SDL_GetPerformanceCounter();
+    pt.swap_us += (float)GetElapsedMicroseconds(finish_time, swap_t1);
+    if (pt_pad_read) {
+        pt.input_us = (float)GetElapsedMicroseconds(pt_pad_read, swap_t1);
+        pt_pad_read = 0;
+    }
+    pt.presents++;
+    pt.finish = finish;
+    pt.internal_res = (int)internal_res;
+    pt.canvas_w = canvas_size.w;
+    pt.canvas_h = canvas_size.h;
+    pt.window_w = win.w;
+    pt.window_h = win.h;
+    pt.shader = Fx_Active() ? Psyz_Shader : 0;
+    Gpu_Collect();
+    pt.gpu_timer = Gpu_TimerKind();
+    pt.gpu_ratio = gpu.ratio > 0 ? gpu.ratio : 1;
+    if (!pt.gl_renderer) {
+        pt.gl_renderer = (const char*)glGetString(GL_RENDERER);
+        pt.gl_version = (const char*)glGetString(GL_VERSION);
+    }
+    Hd_StatsFrame(present_t0, last_frame_time, fin0, finish_time, swap_t1,
+                  internal_res);
 
     // after the swap: the shown frame keeps its canvas, the next frame draws
     // a fresh one at the new resolution (no frame with black side bars)
@@ -1594,6 +1947,7 @@ static void PlatformBackend_Present(void) {
     glBindTexture(GL_TEXTURE_2D, vram_texture);
     glViewport(0, 0, VRAM_W, VRAM_H);
     glEnable(GL_SCISSOR_TEST);
+    Gpu_Pass(PSYZ_GPU_GAME);
 }
 
 static void QuitPlatform(void) {
@@ -1649,6 +2003,7 @@ void ResetPlatform(void) {
     }
     ReleaseCanvases();
     Fx_Reset();
+    Gpu_Reset();
     internal_res = 1;
     glDeleteTextures(1, &rgb24_texture);
     rgb24_texture = 0;
@@ -1889,6 +2244,7 @@ int Draw_ExequeSync() {
     if (!n_readbacks) {
         return 0;
     }
+    const Uint64 sync_t0 = SDL_GetPerformanceCounter();
     // WebGL forbids blocking waits, glGetBufferSubData waits instead
 #ifndef __EMSCRIPTEN__
     while (glClientWaitSync(readback_fence, GL_SYNC_FLUSH_COMMANDS_BIT,
@@ -1923,6 +2279,7 @@ int Draw_ExequeSync() {
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     n_readbacks = 0;
     readback_used = 0;
+    pt.sync_us += Pt_Us(sync_t0);
     return 0;
 }
 
@@ -2388,7 +2745,7 @@ static void UploadVramPart(const PS1_RECT* rect, const u8* buf, SDL_Rect clip) {
     MarkRgb24Dirty(part.x, part.y, part.w, part.h);
     SyncNativeVramToScaled(part.x, part.y, part.w, part.h);
 }
-void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
+static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
     }
@@ -2449,7 +2806,25 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
         }
     }
 }
+
+void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    LoadImage_Upload(rect, p);
+    pt.load_us += Pt_Us(t0);
+    if (rect->w > 0 && rect->h > 0) {
+        pt.loads++;
+        pt.load_bytes += rect->w * rect->h * 2;
+    }
+}
+static void StoreImage_Read(PS1_RECT* rect, u_long* p);
 void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    StoreImage_Read(rect, p);
+    pt.store_us += Pt_Us(t0);
+    pt.stores++;
+}
+
+static void StoreImage_Read(PS1_RECT* rect, u_long* p) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
     }
@@ -2732,6 +3107,7 @@ void Draw_FlushBuffer(void) {
     }
     Late_DropShown(scissor_rect);
     hd_st.flushes++;
+    pt.flushes++;
     // the area is the one of the batch: Draw_SetAreaEnd flushes before
     // updating scissor_rect
     const VideoLayout layout = ResolveVideoLayout();
@@ -2771,6 +3147,7 @@ void Draw_FlushBuffer(void) {
     glUseProgram(shader_program);
     glBindVertexArray(VAO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
+    const Uint64 buffer_t0 = SDL_GetPerformanceCounter();
     glBufferSubData(
         GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(Vertex) * (size_t)n_vertices),
         vertex_buf);
@@ -2778,6 +3155,7 @@ void Draw_FlushBuffer(void) {
     glBufferSubData(
         GL_ELEMENT_ARRAY_BUFFER, 0,
         (GLsizeiptr)(sizeof(*index_buf) * (size_t)n_indices), index_buf);
+    pt.buffer_us += Pt_Us(buffer_t0);
     glBindVertexArray(VAO);
     {
         // The grid squeezes x around the draw offset: offset + x * scale.

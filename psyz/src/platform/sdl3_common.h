@@ -225,6 +225,15 @@ static double target_frame_time_us = 1000000.0 / VSYNC_NTSC;
 static Uint64 perf_frequency = 0;
 static Uint64 last_frame_time = 0;
 static Uint64 finish_time = 0;
+static Uint64 pt_pad_read; // Psyz_PresentTimes: the first read since a swap
+static Uint64 pt_limit;    // and the limiter's sleeps, in counter ticks
+static Uint64 pt_events;   // and the event pump of VSync()
+
+static void LimiterSleep(Uint64 ticks) {
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    SDL_DelayPrecise(SDL_NS_PER_SECOND * ticks / perf_frequency);
+    pt_limit += SDL_GetPerformanceCounter() - t0;
+}
 static Uint64 frame_deadline = 0; // when the frame limiter releases the frame
 static PsyzVsyncMode vsync_mode = PSYZ_VSYNC_AUTO;
 static PsyzDitherMode dither_mode = PSYZ_DITHER_AUTO;
@@ -708,9 +717,11 @@ static void WaitForNextFrame(int frames) {
 
 #ifdef PLATFORM_WEB
     // yield to browser
+    const Uint64 web_t0 = SDL_GetPerformanceCounter();
     for (; frames > 0; frames--) {
         Psyz_WebWaitForNextFrame();
     }
+    pt_limit += SDL_GetPerformanceCounter() - web_t0;
 #else
     if (use_driver_vsync) {
         for (int i = 1; i < frames; i++) {
@@ -724,8 +735,7 @@ static void WaitForNextFrame(int frames) {
             last_frame_time + (Uint64)(floor_us * (double)perf_frequency / 1e6);
         Uint64 current_time = SDL_GetPerformanceCounter();
         if (current_time < floor_time) {
-            SDL_DelayPrecise(SDL_NS_PER_SECOND * (floor_time - current_time) /
-                             perf_frequency);
+            LimiterSleep(floor_time - current_time);
         }
     } else
 #endif
@@ -741,9 +751,7 @@ static void WaitForNextFrame(int frames) {
         if (current_time > frame_deadline + period) {
             frame_deadline = current_time;
         } else if (current_time + slack < frame_deadline) {
-            SDL_DelayPrecise(SDL_NS_PER_SECOND *
-                             (frame_deadline - slack - current_time) /
-                             perf_frequency);
+            LimiterSleep(frame_deadline - slack - current_time);
             gpu_stats_sleeps++;
         }
     }
@@ -826,7 +834,9 @@ int Psyz_VideoVSync(int mode) {
         } else {
             PlatformBackend_SkipPresent();
         }
+        const Uint64 events_t0 = SDL_GetPerformanceCounter();
         PollEvents();
+        pt_events += SDL_GetPerformanceCounter() - events_t0;
         WaitForNextFrame(mode > 1 ? mode : 1);
         last_vsync_us = (Uint32)(SDL_GetTicksNS() / 1000);
     }
@@ -1201,6 +1211,9 @@ static unsigned int SinglePadRead(int id) {
     if (id < 0 || id >= LEN(gamepads)) {
         WARNF("invalid pad id %d", id);
         return 0;
+    }
+    if (!pt_pad_read) {
+        pt_pad_read = SDL_GetPerformanceCounter();
     }
 
     u_long pressed = 0;
