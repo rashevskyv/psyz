@@ -452,20 +452,65 @@ static void UniHdOn(int on) {
 static GLint uniform_flip_y = -1;
 static GLuint vram_texture;
 static GLuint vram_fbo = 0;
+// vram_texture again, for the point uploads. Mesa nvc0 flushes its texture
+// cache only after an FBO change: points into the draw target (vram_fbo at
+// internal_res 1) would let the next draw sample the old texels.
+static GLuint vram_points_fbo = 0;
 static GLuint scratch_texture = 0;
 static GLuint scratch_fbo = 0;
+
+int Psyz_FastVram = 1; // psyz/video.h
+// 16x16 pixel cells of VRAM, one bit each: set where VRAM may differ from
+// hd_shadow (the GPU wrote there)
+static uint64_t gpu_cells[VRAM_H / 16];
+
+// the bits of cells x0 to x1 - 1
+static uint64_t CellBits(int x0, int x1) {
+    return x1 > x0 ? (~0ULL >> (64 - (x1 - x0))) << x0 : 0;
+}
+
+static bool VramClip(SDL_Rect* r) {
+    const SDL_Rect vram = {0, 0, VRAM_W, VRAM_H};
+    return SDL_GetRectIntersection(r, &vram, r);
+}
+
+// marks every cell that r touches
+static void Cells_Set(SDL_Rect r) {
+    if (!VramClip(&r)) {
+        return;
+    }
+    const uint64_t bits = CellBits(r.x / 16, (r.x + r.w + 15) / 16);
+    for (int y = r.y / 16; y < (r.y + r.h + 15) / 16; y++) {
+        gpu_cells[y] |= bits;
+    }
+}
+
+static bool Cells_Any(SDL_Rect r) {
+    if (!VramClip(&r)) {
+        return false;
+    }
+    const uint64_t bits = CellBits(r.x / 16, (r.x + r.w + 15) / 16);
+    for (int y = r.y / 16; y < (r.y + r.h + 15) / 16; y++) {
+        if (gpu_cells[y] & bits) {
+            return true;
+        }
+    }
+    return false;
+}
 
 #define READBACK_BYTES (VRAM_W * VRAM_H * 4)
 typedef struct {
     size_t offset;
     int w, h;
     u_long* dst;
+    bool ram; // copied from hd_shadow at the call, not in the PBO
 } Readback;
 static GLuint readback_pbo = 0;
 static GLsync readback_fence = 0;
 static Readback readbacks[MAX_PENDING_STORES];
 static int n_readbacks = 0;
-static size_t readback_used = 0;
+static size_t readback_used = 0; // 4 bytes a pixel, the RAM ones too
+static u16 ram_readbacks[READBACK_BYTES / 4];
 static GLuint scaled_vram_texture = 0;
 static GLuint scaled_vram_fbo = 0; // it's vram_fbo * internal_res
 static unsigned internal_res = 1;
@@ -1044,6 +1089,7 @@ bool InitPlatform(void) {
     glEnable(GL_BLEND);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, VRAM_W, VRAM_H, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, NULL);
+    memset(gpu_cells, 0xFF, sizeof(gpu_cells)); // unknown
 
     glGenFramebuffers(1, &vram_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, vram_fbo);
@@ -1054,6 +1100,10 @@ bool InitPlatform(void) {
         ERRORF("VRAM FBO creation failed");
         return false;
     }
+    glGenFramebuffers(1, &vram_points_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, vram_points_fbo);
+    glFramebufferTexture2D(
+        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, vram_texture, 0);
 
 #if defined(__EMSCRIPTEN__)
     // webgl won't let us read a texture we are drawing to. keep a separate
@@ -1122,6 +1172,7 @@ static void SyncScaledVramToNative(void) {
     if (x1 <= x0 || y1 <= y0) {
         return;
     }
+    Cells_Set((SDL_Rect){x0, y0, x1 - x0, y1 - y0});
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, scaled_vram_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, vram_fbo);
@@ -1294,8 +1345,216 @@ static void FillRect(GLuint fbo, SDL_Rect area, u8 r, u8 g, u8 b) {
     RestoreDrawTarget();
 }
 
-static void UploadImage(GLuint tex, int x, int y, const u8* buf, int pitch,
-                        int sx, int sy, int w, int h) {
+// Small uploads as GL_POINTS. On the Switch each glTexSubImage2D creates and
+// frees a GPU buffer object (~0.35 ms of CPU, any size); glBufferSubData and a
+// draw do not. Desktop core keeps the default point size, 1.
+#define PU_MAX_PIXELS 16384
+#define PU_BYTES (1 << 20) // the ring: one orphan per 16 full-size uploads
+static struct {
+    GLuint program, vao, vbo;
+    GLint size;
+    int used; // bytes of the ring
+    bool failed, saved;
+    GLint prev_program, prev_vao, prev_vbo;
+    GLboolean blend, dither, discard, mask[4];
+} pu;
+static char pu_result[40] = "not run";
+
+const char* Psyz_PointUploadsCheck(void) { return pu_result; }
+
+static const char pu_vert[] =
+    "layout(location = 0) in vec4 color;\n"
+    "uniform vec2 size;\n" // the rect, which is the viewport
+    "flat out highp vec4 c;\n"
+    "void main() {\n"
+    "    int w = int(size.x);\n"
+    "    vec2 p = vec2(gl_VertexID % w, gl_VertexID / w) + 0.5;\n"
+    "    gl_Position = vec4(p / size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    gl_PointSize = 1.0;\n"
+    "    c = color;\n"
+    "}\n";
+// self-check: the same points, colored by a texture
+static const char pu_sample_vert[] =
+    "uniform highp sampler2D tex;\n"
+    "uniform vec2 size;\n"
+    "flat out highp vec4 c;\n"
+    "void main() {\n"
+    "    int w = int(size.x);\n"
+    "    ivec2 t = ivec2(gl_VertexID % w, gl_VertexID / w);\n"
+    "    gl_Position = vec4((vec2(t) + 0.5) / size * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    gl_PointSize = 1.0;\n"
+    "    c = texelFetch(tex, t, 0);\n"
+    "}\n";
+static const char pu_frag[] = "flat in highp vec4 c;\n"
+                              "out vec4 o;\n"
+                              "void main() { o = c; }\n";
+
+// w x h tight RGBA8 pixels to (x, y) of fbo; pu.program, vao and vbo bound
+static void Pu_Draw(GLuint fbo, int x, int y, int w, int h, const u8* src) {
+    const int bytes = w * h * 4;
+    if (pu.used + bytes > PU_BYTES) { // orphan: a pending draw reads the old
+        glBufferData(GL_ARRAY_BUFFER, PU_BYTES, NULL, GL_STREAM_DRAW);
+        pu.used = 0;
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, pu.used, bytes, src);
+    glVertexAttribPointer(
+        0, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, (const void*)(uintptr_t)pu.used);
+    pu.used += bytes;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glDisable(GL_SCISSOR_TEST); // a Blit in between turns it on again
+    glViewport(x, y, w, h);
+    glUniform2f(pu.size, (float)w, (float)h);
+    glDrawArrays(GL_POINTS, 0, w * h);
+}
+
+// The sequence of the game: points through the FBO P of a texture, then a draw
+// into its FBO D that samples them. Twice, so the second patch meets a texture
+// that was sampled before. The draws go to spare rows, one group per round.
+static void Pu_Check(GLuint sample, Uint64 t0) {
+    enum { W = 64, H = 4, N = W * H * 4, PX = 5, PY = 1, PW = 30, PH = 2 };
+    u8 pat[N], patch[PW * PH * 4], want[2 * N], got[2 * N];
+    for (int i = 0; i < W * H; i++) { // each channel takes all 256 values
+        pat[i * 4 + 0] = (u8)i;
+        pat[i * 4 + 1] = (u8)(255 - i);
+        pat[i * 4 + 2] = (u8)(i + 128);
+        pat[i * 4 + 3] = (u8)(i ^ 0x55);
+    }
+    GLuint tex, fbo[2]; // P, D
+    glGenTextures(1, &tex);
+    glGenFramebuffers(2, fbo);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H * 3, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, NULL);
+    for (int i = 0; i < 2; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    }
+    glUseProgram(sample); // its sampler is unit 0
+    glUniform2f(glGetUniformLocation(sample, "size"), W, H);
+    glUseProgram(pu.program);
+    Pu_Draw(fbo[0], 0, 0, W, H, pat);
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < PW * PH; i++) {
+            u8* to = &pat[((PY + i / PW) * W + PX + i % PW) * 4];
+            for (int c = 0; c < 4; c++) {
+                patch[i * 4 + c] = to[c] = (u8)(to[c] ^ (0xFF >> round));
+            }
+        }
+        Pu_Draw(fbo[0], PX, PY, PW, PH, patch);
+        memcpy(want + round * N, pat, N);
+        glUseProgram(sample);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+        glViewport(0, H * (round + 1), W, H);
+        glDrawArrays(GL_POINTS, 0, W * H);
+        glUseProgram(pu.program);
+    }
+    GLint pack;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    memset(got, 0, sizeof(got));
+    glReadPixels(0, H, W, H * 2, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(1, &tex);
+    int wrong = 0;
+    for (int i = 0; i < W * H * 2; i++) {
+        wrong += memcmp(&got[i * 4], &want[i * 4], 4) != 0;
+    }
+    if (wrong) {
+        pu.failed = true;
+        snprintf(pu_result, sizeof(pu_result), "%d of %d pixels wrong", wrong,
+                 W * H * 2);
+    } else {
+        snprintf(pu_result, sizeof(pu_result), "ok");
+    }
+    INFOF("point uploads: %s, %.1f ms", pu_result,
+          GetElapsedMicroseconds(t0, SDL_GetPerformanceCounter()) / 1000.0);
+}
+
+// false: use glTexSubImage2D. The first call of a load saves the state that
+// Pu_End puts back; the first call of all builds and checks.
+static bool Pu_Begin(void) {
+    if (pu.failed) {
+        return false;
+    }
+    if (pu.saved) {
+        return true;
+    }
+    pu.saved = true;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &pu.prev_program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &pu.prev_vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &pu.prev_vbo);
+    pu.blend = glIsEnabled(GL_BLEND);
+    pu.dither = glIsEnabled(GL_DITHER);
+    pu.discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+    glGetBooleanv(GL_COLOR_WRITEMASK, pu.mask);
+    glDisable(GL_BLEND);
+    glDisable(GL_DITHER);
+    glDisable(GL_RASTERIZER_DISCARD);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const bool build = !pu.program;
+    const Uint64 t0 = SDL_GetPerformanceCounter(); // the self-check's cost
+    GLuint sample = 0;
+    if (build) {
+        pu.program = Fx_Link(pu_vert, pu_frag, "point upload");
+        sample = Fx_Link(pu_sample_vert, pu_frag, "point upload check");
+        if (!pu.program || !sample) {
+            glDeleteProgram(sample);
+            pu.failed = true;
+            snprintf(pu_result, sizeof(pu_result), "no shader");
+            return false;
+        }
+        pu.size = glGetUniformLocation(pu.program, "size");
+        glGenVertexArrays(1, &pu.vao);
+        glGenBuffers(1, &pu.vbo);
+    }
+    glUseProgram(pu.program);
+    glBindVertexArray(pu.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, pu.vbo);
+    if (build) {
+        glEnableVertexAttribArray(0);
+        glBufferData(GL_ARRAY_BUFFER, PU_BYTES, NULL, GL_STREAM_DRAW);
+        Pu_Check(sample, t0);
+        glDeleteProgram(sample);
+    }
+    return !pu.failed;
+}
+
+// the end of a load: the state of before, and the draw target as after a Blit
+static void Pu_End(void) {
+    if (!pu.saved) {
+        return;
+    }
+    pu.saved = false;
+    glUseProgram((GLuint)pu.prev_program);
+    glBindVertexArray((GLuint)pu.prev_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)pu.prev_vbo);
+    if (pu.blend) {
+        glEnable(GL_BLEND);
+    }
+    if (pu.dither) {
+        glEnable(GL_DITHER);
+    }
+    if (pu.discard) {
+        glEnable(GL_RASTERIZER_DISCARD);
+    }
+    glColorMask(pu.mask[0], pu.mask[1], pu.mask[2], pu.mask[3]);
+    RestoreDrawTarget(); // also binds vram_texture again
+}
+
+static void UploadImage(GLuint tex, GLuint fbo, int x, int y, const u8* buf,
+                        int pitch, int sx, int sy, int w, int h) {
+    if (Psyz_FastVram && fbo && sx == 0 && w == pitch &&
+        w * h <= PU_MAX_PIXELS && Pu_Begin()) {
+        Pu_Draw(fbo, x, y, w, h, buf + (size_t)sy * pitch * 4);
+        pt.load_points++;
+        return;
+    }
+    pt.load_direct++;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -1339,6 +1598,7 @@ static void SyncCanvasToVram(int fb_index) {
     }
     const SDL_Rect c =
         ScaleRect((SDL_Rect){r.x + s.x, r.y + s.y, r.w, r.h}, (int)canvas_res);
+    Cells_Set(r);
     Blit(canvas_fbo[fb_index], c, vram_fbo, r);
     if (HasSeparateDrawTarget()) {
         Blit(canvas_fbo[fb_index], c, scaled_vram_fbo,
@@ -1354,6 +1614,40 @@ static void SyncDirtyCanvases(const SDL_Rect* region) {
             SyncCanvasToVram(i);
         }
     }
+}
+
+// VRAM holds hd_shadow's pixels in r again: only the cells wholly inside
+static void Cells_Clean(SDL_Rect r) {
+    if (!VramClip(&r)) {
+        return;
+    }
+    const uint64_t bits = CellBits((r.x + 15) / 16, (r.x + r.w) / 16);
+    for (int y = (r.y + 15) / 16; y < (r.y + r.h) / 16; y++) {
+        gpu_cells[y] &= ~bits;
+    }
+    // the canvases own the framebuffers
+    for (int i = 0; i < fb_origin_count; i++) {
+        const SDL_Rect fb = GetFbRect(i);
+        if (SDL_HasRectIntersection(&r, &fb)) {
+            Cells_Set(fb);
+        }
+    }
+}
+
+// VRAM holds what hd_shadow holds in all of r, and no canvas has newer pixels
+static bool Cells_Match(SDL_Rect r) {
+    if (r.x < 0 || r.y < 0 || r.w <= 0 || r.h <= 0 || r.x + r.w > VRAM_W ||
+        r.y + r.h > VRAM_H) {
+        return false;
+    }
+    for (int i = 0; i < fb_origin_count; i++) {
+        const SDL_Rect fb = GetFbRect(i);
+        if (SDL_HasRectIntersection(&r, &fb) ||
+            SDL_HasRectIntersection(&r, &canvas_dirty[i])) {
+            return false;
+        }
+    }
+    return !Cells_Any(r);
 }
 
 // VRAM becomes the only copy of the framebuffers outside of native mode
@@ -1461,16 +1755,16 @@ static void CanvasUploadImage(
         return;
     }
     if (canvas_res == 1) {
-        UploadImage(canvas_tex[fb_index], dst.x, dst.y, buf, rect->w,
-                    dst.x - img.x, dst.y - img.y, dst.w, dst.h);
+        UploadImage(canvas_tex[fb_index], canvas_fbo[fb_index], dst.x, dst.y,
+                    buf, rect->w, dst.x - img.x, dst.y - img.y, dst.w, dst.h);
         return;
     }
     // uploads can't scale: stage in the scratch texture and blit it
     if (!EnsureScratchFbo()) {
         return;
     }
-    UploadImage(scratch_texture, 0, 0, buf, rect->w, dst.x - img.x,
-                dst.y - img.y, dst.w, dst.h);
+    UploadImage(scratch_texture, scratch_fbo, 0, 0, buf, rect->w,
+                dst.x - img.x, dst.y - img.y, dst.w, dst.h);
     Blit(scratch_fbo, (SDL_Rect){0, 0, dst.w, dst.h}, canvas_fbo[fb_index],
          ScaleRect(dst, (int)canvas_res));
 }
@@ -2156,6 +2450,7 @@ static void QuitPlatform(void) {
         SDL_GL_DestroyContext(glContext);
         glContext = NULL;
     }
+    memset(&pu, 0, sizeof(pu)); // a new context has none of these names
     if (sdl3_window) {
         SDL_DestroyWindow(sdl3_window);
         sdl3_window = NULL;
@@ -2181,6 +2476,11 @@ void ResetPlatform(void) {
         glDeleteFramebuffers(1, &vram_fbo);
         vram_fbo = 0;
     }
+    glDeleteFramebuffers(1, &vram_points_fbo);
+    vram_points_fbo = 0;
+    glDeleteProgram(pu.program);
+    glDeleteVertexArrays(1, &pu.vao);
+    glDeleteBuffers(1, &pu.vbo);
     if (scratch_texture) {
         glDeleteTextures(1, &scratch_texture);
         scratch_texture = 0;
@@ -2441,38 +2741,55 @@ int Draw_ExequeSync() {
         return 0;
     }
     const Uint64 sync_t0 = SDL_GetPerformanceCounter();
-    // WebGL forbids blocking waits, glGetBufferSubData waits instead
+    size_t gpu_bytes = 0; // the PBO up to the last GPU readback
+    for (int i = 0; i < n_readbacks; i++) {
+        const Readback* r = &readbacks[i];
+        if (!r->ram) {
+            gpu_bytes = r->offset + (size_t)r->w * r->h * 4;
+        }
+    }
+    const u8* map = NULL;
+    if (gpu_bytes) {
+        // WebGL forbids blocking waits, glGetBufferSubData waits instead
 #ifndef __EMSCRIPTEN__
-    while (glClientWaitSync(readback_fence, GL_SYNC_FLUSH_COMMANDS_BIT,
-                            1000000000) == GL_TIMEOUT_EXPIRED) {
-    }
+        while (glClientWaitSync(readback_fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                1000000000) == GL_TIMEOUT_EXPIRED) {
+        }
 #endif
-    glDeleteSync(readback_fence);
-    readback_fence = 0;
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo);
+        glDeleteSync(readback_fence);
+        readback_fence = 0;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo);
 #ifdef __EMSCRIPTEN__
-    u8* map = GetVramConvertBuffer(readback_used);
-    if (map) {
-        glGetBufferSubData(
-            GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)readback_used, map);
-    }
+        u8* copy = GetVramConvertBuffer(gpu_bytes);
+        if (copy) {
+            glGetBufferSubData(
+                GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)gpu_bytes, copy);
+        }
+        map = copy;
 #else
-    const u8* map = glMapBufferRange(
-        GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)readback_used, GL_MAP_READ_BIT);
+        map = glMapBufferRange(
+            GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)gpu_bytes, GL_MAP_READ_BIT);
 #endif
-    if (map) {
-        for (int i = 0; i < n_readbacks; i++) {
-            const Readback* r = &readbacks[i];
+        if (!map) {
+            ERRORF("failed to map the readback buffer");
+        }
+    }
+    for (int i = 0; i < n_readbacks; i++) {
+        const Readback* r = &readbacks[i];
+        if (r->ram) {
+            memcpy(r->dst, ram_readbacks + r->offset / 4,
+                   (size_t)r->w * r->h * 2);
+        } else if (map) {
             ConvertRgba8888ToRgb5551(
                 map + r->offset, (u16*)r->dst, (size_t)r->w * r->h);
         }
-    } else {
-        ERRORF("failed to map the readback buffer");
     }
+    if (gpu_bytes) {
 #ifndef __EMSCRIPTEN__
-    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
 #endif
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
     n_readbacks = 0;
     readback_used = 0;
     pt.sync_us += Pt_Us(sync_t0);
@@ -3052,6 +3369,8 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
                   rect->w * internal_res, rect->h * internal_res);
         glClear(GL_COLOR_BUFFER_BIT);
     }
+    // before UpdateScissor: its flush marks what it draws
+    Cells_Clean(area);
     BindDrawFbo();
     UpdateScissor();
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
@@ -3072,11 +3391,26 @@ static void UploadVramPart(const PS1_RECT* rect, const u8* buf, SDL_Rect clip) {
     if (!SDL_GetRectIntersection(&area, &clip, &part)) {
         return;
     }
-    UploadImage(vram_texture, part.x, part.y, buf, rect->w, part.x - rect->x,
-                part.y - rect->y, part.w, part.h);
+    const Uint64 t0 = SDL_GetPerformanceCounter();
+    UploadImage(vram_texture, vram_points_fbo, part.x, part.y, buf, rect->w,
+                part.x - rect->x, part.y - rect->y, part.w, part.h);
+    pt.load_vram_us += Pt_Us(t0);
     MarkRgb24Dirty(part.x, part.y, part.w, part.h);
     SyncNativeVramToScaled(part.x, part.y, part.w, part.h);
 }
+static bool Shadow_Equals(const PS1_RECT* r, const u16* p) {
+    if (r->x < 0 || r->y < 0 || r->x + r->w > VRAM_W || r->y + r->h > VRAM_H) {
+        return false;
+    }
+    for (int y = 0; y < r->h; y++) {
+        if (memcmp(&hd_shadow[(r->y + y) * VRAM_W + r->x], p + y * r->w,
+                   (size_t)r->w * 2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
@@ -3086,12 +3420,14 @@ static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
               rect->y, rect->w, rect->h);
         return;
     }
+    const SDL_Rect area = {rect->x, rect->y, rect->w, rect->h};
+    const bool same = Psyz_FastVram && Cells_Match(area) &&
+                      Shadow_Equals(rect, (const u16*)p);
     Hd_ShadowLoad(rect, (const u16*)p);
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
     const VideoLayout layout = ResolveVideoLayout();
-    const SDL_Rect area = {rect->x, rect->y, rect->w, rect->h};
     const SDL_Rect vram = {0, 0, VRAM_W, VRAM_H};
     SDL_Rect clamped;
     Late_DropShown(area);
@@ -3103,12 +3439,21 @@ static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
                   rect->x, rect->y, rect->w, rect->h, VRAM_W, VRAM_H);
         }
     }
+    // VRAM holds these pixels already: no conversion, no upload. Asked again:
+    // LeaveNative may have written a canvas back.
+    if (same && Cells_Match(area)) {
+        pt.load_same++;
+        return;
+    }
     size_t count = (size_t)rect->w * rect->h;
     u8* buf = GetVramConvertBuffer(count * 4);
     if (!buf) {
+        Cells_Set(area);
         return;
     }
+    const Uint64 convert_t0 = SDL_GetPerformanceCounter();
     ConvertRgb5551ToRgba8888((const u16*)p, buf, count);
+    pt.load_convert_us += Pt_Us(convert_t0);
 
     // an image touching the framebuffer being drawn only writes VRAM inside
     // it and its canvas gets all of it, so the overhang keeps nearby VRAM.
@@ -3121,8 +3466,11 @@ static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
         bool canvas = PrepareCanvas(&layout, fb_index);
         UploadVramPart(rect, buf, fb);
         if (canvas) {
+            const Uint64 t0 = SDL_GetPerformanceCounter();
             CanvasUploadImage(&layout, fb_index, rect, buf);
+            pt.load_canvas_us += Pt_Us(t0);
         }
+        Cells_Set(area); // VRAM got only a part of the image
         return;
     }
     bool canvas[FB_COUNT] = {false};
@@ -3132,17 +3480,26 @@ static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
                     PrepareCanvas(&layout, i);
     }
     UploadVramPart(rect, buf, vram);
+    Cells_Clean(area);
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
         if (canvas[i]) {
+            const Uint64 t0 = SDL_GetPerformanceCounter();
             CanvasUploadImage(&layout, i, rect, buf);
+            pt.load_canvas_us += Pt_Us(t0);
         }
     }
 }
 
 void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
     const Uint64 t0 = SDL_GetPerformanceCounter();
+    const float parts =
+        pt.load_convert_us + pt.load_vram_us + pt.load_canvas_us;
     LoadImage_Upload(rect, p);
-    pt.load_us += Pt_Us(t0);
+    Pu_End();
+    const float us = Pt_Us(t0);
+    pt.load_us += us;
+    pt.load_other_us += us - (pt.load_convert_us + pt.load_vram_us +
+                              pt.load_canvas_us - parts);
     if (rect->w > 0 && rect->h > 0) {
         pt.loads++;
         pt.load_bytes += rect->w * rect->h * 2;
@@ -3172,6 +3529,26 @@ static void StoreImage_Read(PS1_RECT* rect, u_long* p) {
         readback_used + bytes > READBACK_BYTES) {
         Draw_ExequeSync();
     }
+    const SDL_Rect area = {rect->x, rect->y, rect->w, rect->h};
+    const SDL_Rect batch = PendingBatchRect();
+    if (Psyz_FastVram && Cells_Match(area) &&
+        !SDL_HasRectIntersection(&area, &batch)) {
+        // Draw_ExequeSync delivers it, in call order with the GPU ones
+        u16* copy = ram_readbacks + readback_used / 4;
+        for (int y = 0; y < rect->h; y++) {
+            memcpy(copy + y * rect->w,
+                   &hd_shadow[(rect->y + y) * VRAM_W + rect->x],
+                   (size_t)rect->w * 2);
+        }
+        readbacks[n_readbacks++] = (Readback){.offset = readback_used,
+                                              .w = rect->w,
+                                              .h = rect->h,
+                                              .dst = p,
+                                              .ram = true};
+        readback_used += bytes;
+        pt.stores_ram++;
+        return;
+    }
     if (!readback_pbo) {
         glGenBuffers(1, &readback_pbo);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo);
@@ -3179,7 +3556,7 @@ static void StoreImage_Read(PS1_RECT* rect, u_long* p) {
             GL_PIXEL_PACK_BUFFER, READBACK_BYTES, NULL, GL_STREAM_READ);
     }
     Draw_FlushBuffer(); // flush primitives before operating with the VRAM
-    SyncDirtyCanvases(&(SDL_Rect){rect->x, rect->y, rect->w, rect->h});
+    SyncDirtyCanvases(&area);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, vram_fbo);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -3264,9 +3641,13 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     } else {
         LeaveNative();
     }
+    const SDL_Rect dst = {dst_x, dst_y, copy_w, copy_h};
+    // a copy of pixels that hd_shadow knows stays known
+    const bool known = !Cells_Any((SDL_Rect){src_x, src_y, copy_w, copy_h});
 
     // same-FBO blit work-around for MESA and macOS
     if (!EnsureScratchFbo()) {
+        Cells_Set(dst);
         return;
     }
     glDisable(GL_SCISSOR_TEST);
@@ -3299,7 +3680,11 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     MarkRgb24Dirty(dst_x, dst_y, copy_w, copy_h);
     BindDrawFbo();
     glEnable(GL_SCISSOR_TEST);
-    const SDL_Rect dst = {dst_x, dst_y, copy_w, copy_h};
+    if (known) {
+        Cells_Clean(dst);
+    } else {
+        Cells_Set(dst);
+    }
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
         SDL_Rect fb = GetFbRect(i);
         if (SDL_HasRectIntersection(&dst, &fb) && PrepareCanvas(&layout, i)) {
@@ -3449,6 +3834,7 @@ void Draw_FlushBuffer(void) {
     if (VBO == -1) {
         Draw_InitBuffer();
     }
+    Cells_Set(scissor_rect);
     if (late_cur) {
         Late_Capture();
         Draw_ResetBuffer();
@@ -3589,6 +3975,9 @@ void Draw_FlushBuffer(void) {
     }
     DrawRuns(vertex_buf, index_buf, n_indices);
     if (fb_index >= 0) {
+        if (keep) {
+            Cells_Set(GetFbRect(fb_index));
+        }
         InvalidateCanvas(
             &layout, fb_index, keep ? GetFbRect(fb_index) : scissor_rect);
         RestoreDrawTarget();

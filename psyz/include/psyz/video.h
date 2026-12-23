@@ -613,6 +613,18 @@ typedef enum {
 } PsyzGpuPass;
 
 /**
+ * @brief Non-zero (default): the fast VRAM paths
+ *
+ * Small VRAM and canvas uploads are GL_POINTS draws, a LoadImage of pixels
+ * that VRAM already holds is skipped, and a StoreImage of an area that the GPU
+ * did not write is read from the CPU copy. 0: none of the three. Can change
+ * between frames. sdl3_gl only.
+ */
+extern int Psyz_FastVram;
+/** @brief The self-check of the point uploads: "ok", "not run" or the fault */
+const char* Psyz_PointUploadsCheck(void);
+
+/**
  * @brief What the presents did since the previous Psyz_PresentTimes call
  *
  * Times in microseconds of CPU time, summed over those presents (a game frame
@@ -631,6 +643,14 @@ typedef struct {
     float events_us;   /**< the event pump of VSync() */
     float input_us;    /**< first pad read to the end of the swap, 0: none */
     float load_us;     /**< Draw_LoadImage */
+    float load_convert_us; /**< of load_us: 5551 to 8888 */
+    float load_vram_us;    /**< of load_us: the upload to VRAM */
+    float load_canvas_us;  /**< of load_us: the uploads to the canvases */
+    float load_other_us;   /**< of load_us: the rest, syncs included */
+    unsigned load_points; /**< per target: uploads by points */
+    unsigned load_direct; /**< per target: uploads by glTexSubImage2D */
+    unsigned load_same;   /**< LoadImage calls that VRAM already held */
+    unsigned stores_ram;  /**< StoreImage calls read from the CPU copy */
     float buffer_us;   /**< glBufferSubData of the flushes */
     float sync_us;     /**< blocked in Draw_ExequeSync */
     unsigned loads, load_bytes, flushes;
