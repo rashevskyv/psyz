@@ -1580,6 +1580,9 @@ static bool PrepareRgb24(void) {
     return true;
 }
 
+// the underlay hides the whole window in this present (Psyz_UnderlayCoversCB)
+static bool under_covered;
+
 static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
 static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen);
 static void Late_DrawScreen(int win_w, int win_h);
@@ -2008,12 +2011,21 @@ static void PlatformBackend_Present(void) {
     pt.acquire_us += Pt_Us(acquire_t0);
     const Uint64 picture_t0 = SDL_GetPerformanceCounter();
 
+    // a covered game picture is not drawn, but it counts as shown
+    under_covered = underlay_covers_cb && underlay_covers_cb(win.w, win.h);
+    if (under_covered) {
+        PlatformBackend_SkipPresent();
+        glslp.filled = false; // a preset's history: filled again next time
+    }
+
     if (native_present) {
         if (fb_index >= 0) {
             const SDL_Rect p = GetCanvasPresentRect(&layout, win.w, win.h);
             const int cw = layout.canvas.w * (int)canvas_res;
             const int ch = layout.canvas.h * (int)canvas_res;
-            if (Fx_Present(canvas_fbo[fb_index], (SDL_Rect){0, 0, cw, ch},
+            if (under_covered) {
+            } else if (Fx_Present(
+                           canvas_fbo[fb_index], (SDL_Rect){0, 0, cw, ch},
                            layout.canvas.w, layout.canvas.h,
                            (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h})) {
                 // the picture has the HD art: no pass over it, but the
@@ -2033,10 +2045,11 @@ static void PlatformBackend_Present(void) {
                       (SDL_Rect){0, 0, canvas_size.w, canvas_size.h}, false);
         }
     } else if (disp_on) {
-        if (debug_show_vram ||
-            !Fx_Present(use_rgb24 ? rgb24_fbo : GetDrawFbo(),
-                        (SDL_Rect){src.x * n, src.y * n, src.w * n, src.h * n},
-                        src.w, src.h, dst)) {
+        if (!under_covered &&
+            (debug_show_vram ||
+             !Fx_Present(use_rgb24 ? rgb24_fbo : GetDrawFbo(),
+                         (SDL_Rect){src.x * n, src.y * n, src.w * n, src.h * n},
+                         src.w, src.h, dst))) {
             glBlitFramebuffer(
                 src.x * n, (src.y + src.h) * n, (src.x + src.w) * n, src.y * n,
                 dst.x, dst.y, dst.x + dst.w, dst.y + dst.h, GL_COLOR_BUFFER_BIT,
@@ -3687,6 +3700,9 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                 continue;
             }
             pg->shown = true;
+            if (under_covered && !screen) {
+                continue;
+            }
             if (b->scale > 0) { // units of scale display pixels
                 const float s = (float)b->scale;
                 glScissor(vp.x, vp.y, vp.w, vp.h);

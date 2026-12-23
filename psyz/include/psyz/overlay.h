@@ -1,6 +1,8 @@
 #ifndef PSYZ_OVERLAY_H
 #define PSYZ_OVERLAY_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +28,12 @@ PsyzOverlayFrameCB Psyz_OverlayFrameCB(PsyzOverlayFrameCB cb);
 // the graphics state as it was. OpenGL backend only.
 typedef void (*PsyzUnderlayCB)(int win_w, int win_h);
 void Psyz_UnderlayCB(PsyzUnderlayCB cb);
+
+// Asked before the game picture is drawn: true says that the underlay callback
+// of this present paints the whole window opaque, so the picture below is left
+// out. OpenGL backend only.
+typedef bool (*PsyzUnderlayCoversCB)(int win_w, int win_h);
+void Psyz_UnderlayCoversCB(PsyzUnderlayCoversCB cb);
 
 // Register the destroy callback.
 // Returns the previous callback, or NULL if none was set.
