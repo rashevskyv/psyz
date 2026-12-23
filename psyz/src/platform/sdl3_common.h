@@ -252,6 +252,8 @@ PsyzOverlayFrameCB Psyz_OverlayFrameCB(PsyzOverlayFrameCB cb) {
 
 static PsyzUnderlayCB underlay_cb;
 void Psyz_UnderlayCB(PsyzUnderlayCB cb) { underlay_cb = cb; }
+static PsyzUnderlayCoversCB underlay_covers_cb;
+void Psyz_UnderlayCoversCB(PsyzUnderlayCoversCB cb) { underlay_covers_cb = cb; }
 
 static PsyzOverlayDestroyCB overlay_destroy_cb;
 PsyzOverlayDestroyCB Psyz_OverlayDestroyCB(PsyzOverlayDestroyCB cb) {
