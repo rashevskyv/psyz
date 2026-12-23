@@ -80,6 +80,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y);
 void Draw_PutDispEnv(DISPENV* disp);
 void Draw_ResetBuffer(void);
 void Draw_FlushBuffer(void);
+void Draw_Submit(void); // hand what was drawn to the GPU, do not wait
 int Draw_PushPrim(u_long* packets, int max_len);
 int Draw_ExequeSync();
 

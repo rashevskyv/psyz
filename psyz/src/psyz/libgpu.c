@@ -196,6 +196,11 @@ int Psyz_GpuExeque() {
     return 0;
 }
 
+void Psyz_GpuKick(void) {
+    GPU_Flush();
+    Draw_Submit();
+}
+
 static void GPU_SyncIfPending(void) {
     if (n_pending_stores) {
         Psyz_GpuExeque();

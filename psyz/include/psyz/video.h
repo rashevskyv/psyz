@@ -597,7 +597,7 @@ int Psyz_VideoSetLateScreen(int scale, int x, int y);
 
 /** Passes of Psyz_PresentTimes.gpu_us, in frame order */
 typedef enum {
-    PSYZ_GPU_GAME,    /**< end of a present to the next one: may hold idle */
+    PSYZ_GPU_GAME,    /**< end of a present to Psyz_GpuKick: may hold idle */
     PSYZ_GPU_PICTURE, /**< the blit or screen shader, HD over, late pass */
     PSYZ_GPU_MAP,     /**< the underlay */
     PSYZ_GPU_REST,    /**< screen late pass and overlay */

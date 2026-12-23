@@ -84,6 +84,14 @@ void Psyz_GpuWriteGP0(unsigned int word);
 int Psyz_GpuExeque(void);
 
 /**
+ * @brief Draw the queued primitives and start the GPU on them, with no wait
+ *
+ * For the end of the frame's draw list: the GPU then works while the CPU runs
+ * the game logic. Nothing is synchronized (sdl3_gl only, else just the draw).
+ */
+void Psyz_GpuKick(void);
+
+/**
  * @brief Write a GP1 word to control the display
  *
  * GP1 (1F801814h) is the PS1 display control port responsible for configuring

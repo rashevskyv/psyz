@@ -69,6 +69,12 @@ static struct HdOver {
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
+// the box of the entries of framebuffer fb that a primitive can still hide, or
+// a bigger one. Each new entry must set stale; the other changes only shrink it
+static struct {
+    int fb, x0, y0, x1, y1;
+    bool stale;
+} hd_live = {.stale = true};
 
 // a new frame in framebuffer fb: the entries shown from it go
 // semi-transparent B+F or B+F/4 (abr 1 or 3): the canvas copy and the
@@ -85,6 +91,7 @@ static void Hd_OverDropShown(int fb) {
         }
     }
     hd_over_count = n;
+    hd_live.stale = true;
 }
 
 // Psyz_VideoSetLate: a late pass never reaches VRAM or a canvas. Its
@@ -93,7 +100,9 @@ static void Hd_OverDropShown(int fb) {
 // (VSync(2) presents twice) and goes at the next write into that area.
 #define LATE_PAGES 2
 #define LATE_BATCHES 64
-#define LATE_VERTICES (4 * 16384)
+// one upload of a page must fit the u16 indices of the stream buffer, and
+// index 0xFFFF restarts a primitive in WebGL2
+#define LATE_VERTICES (4 * 16384 - 1)
 #define LATE_INDICES (6 * 16384)
 static struct LatePage {
     SDL_Rect area; // the VRAM draw area of the pass
@@ -108,7 +117,7 @@ static struct LatePage {
         int v0, nv, i0, ni;
     } b[LATE_BATCHES];
     Vertex v[LATE_VERTICES];
-    unsigned short i[LATE_INDICES]; // batch-local
+    unsigned short i[LATE_INDICES]; // page-local: into v
 } late_pages[LATE_PAGES];
 static struct LatePage* late_cur;
 static struct LatePage* late_screen; // the most recently submitted overlay
@@ -402,6 +411,44 @@ static GLint uniform_sub_grid = 0;
 static GLint uniform_target_size = 0;
 static GLint uniform_hd_on = -1, uniform_hd_map = -1, uniform_hd_clamp = -1;
 static GLint uniform_hd_bias = -1;
+
+// The last values sent to the uniforms of shader_program that change between
+// draws. Only this file writes this program, so an equal value is not sent
+// again: after any glUniform the driver uploads the constants once more.
+// NaN / -1: not known
+static struct {
+    int hd_on;
+    float offset[2], half[2], grid[2], target[2], flip, map[4], clamp[4], bias;
+} uni;
+
+static void Uni1f(GLint loc, float* now, float x) {
+    if (*now != x) {
+        *now = x;
+        glUniform1f(loc, x);
+    }
+}
+
+static void Uni2f(GLint loc, float* now, float x, float y) {
+    if (now[0] != x || now[1] != y) {
+        now[0] = x;
+        now[1] = y;
+        glUniform2f(loc, x, y);
+    }
+}
+
+static void Uni4fv(GLint loc, float* now, const float* v) {
+    if (now[0] != v[0] || now[1] != v[1] || now[2] != v[2] || now[3] != v[3]) {
+        memcpy(now, v, 4 * sizeof(*now));
+        glUniform4fv(loc, 1, v);
+    }
+}
+
+static void UniHdOn(int on) {
+    if (uni.hd_on != on) {
+        uni.hd_on = on;
+        glUniform1i(uniform_hd_on, on);
+    }
+}
 static GLint uniform_flip_y = -1;
 static GLuint vram_texture;
 static GLuint vram_fbo = 0;
@@ -960,6 +1007,7 @@ bool InitPlatform(void) {
         return false;
     }
     glUseProgram(shader_program);
+    memset(&uni, 0xFF, sizeof(uni)); // a new program: nothing is known
     uniform_resolution = glGetUniformLocation(shader_program, "resolution");
     uniform_tex_vram = glGetUniformLocation(shader_program, "texVram");
     uniform_draw_offset = glGetUniformLocation(shader_program, "drawOffset");
@@ -1543,6 +1591,7 @@ static void Late_DrawScreen(int win_w, int win_h);
 static void PlatformBackend_SkipPresent(void) {
     for (int i = 0; i < hd_over_count; i++) {
         hd_over[i].shown = true;
+        hd_live.stale = true;
     }
 }
 
@@ -1674,6 +1723,11 @@ static void Gpu_Detect(void) {
     } else {
         glDeleteQueries(GPU_RING * PSYZ_GPU_PASSES, &gpu.q[0][0]);
     }
+}
+
+// no timer: the frames that Gpu_Serial samples
+static bool Gpu_SerialFrame(void) {
+    return gpu.mode && gpu.state == 2 && gpu.frame % GPU_SERIAL_EVERY == 0;
 }
 
 // without a timer: the GPU time since `from`, as a glFinish sees it
@@ -1888,8 +1942,7 @@ static void PlatformBackend_Present(void) {
     }
     const Uint64 present_t0 = SDL_GetPerformanceCounter();
     // without a timer query: every 8th present, each pass ends in a glFinish
-    const bool serial =
-        gpu.mode && gpu.state == 2 && gpu.frame % GPU_SERIAL_EVERY == 0;
+    const bool serial = Gpu_SerialFrame();
     if (serial) { // the game pass: the GPU work still left at present
         Gpu_Serial(PSYZ_GPU_GAME, present_t0);
     }
@@ -2415,19 +2468,56 @@ int Draw_ExequeSync() {
 
 static unsigned int VAO = -1, VBO = -1, EBO = -1;
 
+// One ring for all vertex and index data: each upload goes behind the last
+// one, so it never writes bytes that a pending draw reads (the driver would
+// copy or wait). Full: orphan the storage and start at 0 again. GLES 3.0 has
+// no base vertex: the offset is added to a copy of the indices, which keeps
+// the vertex attribute pointers as Draw_InitBuffer set them
+#define STREAM_VERTICES LATE_VERTICES
+#define STREAM_INDICES LATE_INDICES
+static int stream_nv, stream_ni;
+static int stream_first; // the first index of the last upload, DrawIndices
+
+static void Stream_Orphan(void) {
+    glBufferData(GL_ARRAY_BUFFER, sizeof(Vertex) * STREAM_VERTICES, NULL,
+                 GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 sizeof(unsigned short) * STREAM_INDICES, NULL, GL_STREAM_DRAW);
+    stream_nv = stream_ni = 0;
+}
+
+// VAO, VBO and EBO must be bound; i holds indices into v
+static void Stream_Upload(
+    const Vertex* v, int nv, const unsigned short* i, int ni) {
+    static unsigned short rebased[STREAM_INDICES];
+    const Uint64 buffer_t0 = SDL_GetPerformanceCounter();
+    if (stream_nv + nv > STREAM_VERTICES || stream_ni + ni > STREAM_INDICES) {
+        Stream_Orphan();
+    }
+    for (int k = 0; k < ni; k++) {
+        rebased[k] = (unsigned short)(i[k] + stream_nv);
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)sizeof(Vertex) * stream_nv,
+                    (GLsizeiptr)sizeof(Vertex) * nv, v);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
+                    (GLintptr)sizeof(*rebased) * stream_ni,
+                    (GLsizeiptr)sizeof(*rebased) * ni, rebased);
+    stream_first = stream_ni;
+    stream_nv += nv;
+    stream_ni += ni;
+    pt.buffer_us += Pt_Us(buffer_t0);
+}
+
 static void Draw_InitBuffer() {
     glGenVertexArrays(1, &VAO);
     glBindVertexArray(VAO);
 
     glGenBuffers(1, &VBO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    glBufferData(
-        GL_ARRAY_BUFFER, sizeof(vertex_buf), vertex_buf, GL_DYNAMIC_DRAW);
 
     glGenBuffers(1, &EBO);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-    glBufferData(
-        GL_ELEMENT_ARRAY_BUFFER, sizeof(index_buf), index_buf, GL_DYNAMIC_DRAW);
+    Stream_Orphan();
 
     glVertexAttribPointer(
         0, 2, GL_SHORT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, x));
@@ -2542,6 +2632,25 @@ static void Hd_OverHide(const Vertex* v, int nv) {
     // the framebuffer this primitive goes to (the batch flushes on an area
     // change); entries of the other one wait for their present
     const int fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
+    if (hd_live.stale || hd_live.fb != fb) {
+        hd_live.fb = fb;
+        hd_live.stale = false;
+        hd_live.x0 = hd_live.y0 = INT_MAX;
+        hd_live.x1 = hd_live.y1 = INT_MIN;
+        for (int i = 0; i < hd_over_count; i++) {
+            const struct HdOver* o = &hd_over[i];
+            if (!o->hidden && !o->shown && !o->add && o->fb == fb) {
+                hd_live.x0 = MIN(hd_live.x0, o->x0);
+                hd_live.y0 = MIN(hd_live.y0, o->y0);
+                hd_live.x1 = MAX(hd_live.x1, o->x1);
+                hd_live.y1 = MAX(hd_live.y1, o->y1);
+            }
+        }
+    }
+    if (x0 >= hd_live.x1 || hd_live.x0 >= x1 || y0 >= hd_live.y1 ||
+        hd_live.y0 >= y1) {
+        return;
+    }
     for (int i = 0; i < hd_over_count; i++) {
         // ponytail: an additive entry stays over a later opaque primitive
         // too; split it into the canvas if such a case shows up
@@ -2897,10 +3006,9 @@ void Draw_SetOffset(int x, int y) {
     y = y % VRAM_H;
     draw_offset.x = x;
     draw_offset.y = y;
-    if (!sdl3_window && !InitPlatform()) {
-        return;
+    if (!sdl3_window) {
+        InitPlatform(); // the flush sets the uniform
     }
-    glUniform2f(uniform_draw_offset, (float)x, (float)y);
 }
 
 void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
@@ -3219,7 +3327,8 @@ static void SetBlendMode(BlendMode mode) {
 
 static void DrawIndices(int start, int end) {
     glDrawElements(GL_TRIANGLES, end - start, GL_UNSIGNED_SHORT,
-                   (const GLvoid*)((uintptr_t)start * sizeof(unsigned short)));
+                   (const GLvoid*)((uintptr_t)(stream_first + start) *
+                                   sizeof(unsigned short)));
 }
 
 // the triangles in blend runs: a subtract run needs its own equation
@@ -3298,10 +3407,26 @@ static void Late_Capture(void) {
         return;
     }
     memcpy(&pg->v[b.v0], vertex_buf, sizeof(*vertex_buf) * b.nv);
-    memcpy(&pg->i[b.i0], index_buf, sizeof(*index_buf) * b.ni);
+    for (int k = 0; k < b.ni; k++) {
+        pg->i[b.i0 + k] = (unsigned short)(index_buf[k] + b.v0);
+    }
     pg->nv += b.nv;
     pg->ni += b.ni;
     pg->b[pg->nb++] = b;
+}
+
+void Draw_Submit(void) {
+#ifndef __EMSCRIPTEN__ // the browser submits at the end of the frame callback
+    if (sdl3_window) {
+        if (Gpu_SerialFrame()) {
+            return; // the sample at present wants the whole game pass
+        }
+        // the game pass ends here: up to present it would count idle time.
+        // GL work between here and present is in no pass.
+        Gpu_Pass(-1);
+        glFlush();
+    }
+#endif
 }
 
 void Draw_FlushBuffer(void) {
@@ -3358,16 +3483,8 @@ void Draw_FlushBuffer(void) {
     glUseProgram(shader_program);
     glBindVertexArray(VAO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    const Uint64 buffer_t0 = SDL_GetPerformanceCounter();
-    glBufferSubData(
-        GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(Vertex) * (size_t)n_vertices),
-        vertex_buf);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-    glBufferSubData(
-        GL_ELEMENT_ARRAY_BUFFER, 0,
-        (GLsizeiptr)(sizeof(*index_buf) * (size_t)n_indices), index_buf);
-    pt.buffer_us += Pt_Us(buffer_t0);
-    glBindVertexArray(VAO);
+    Stream_Upload(vertex_buf, n_vertices, index_buf, n_indices);
     {
         // The grid squeezes x around the draw offset: offset + x * scale.
         // The shader does the squeeze and the viewport keeps the whole
@@ -3376,17 +3493,18 @@ void Draw_FlushBuffer(void) {
         const float render_scale = (float)internal_res;
         glViewport(0, 0, target_size.w * (GLsizei)internal_res,
                    target_size.h * (GLsizei)internal_res);
-        glUniform2f(uniform_half_pixel,
-                    keep ? 0.0f : 0.5f / (render_scale * grid_scale_x),
-                    keep ? 0.0f : 0.5f / render_scale);
+        Uni1f(uniform_flip_y, &uni.flip, 1.0f);
+        Uni2f(uniform_half_pixel, uni.half,
+              keep ? 0.0f : 0.5f / (render_scale * grid_scale_x),
+              keep ? 0.0f : 0.5f / render_scale);
         // a squeezed grid does not put PS1 pixels on whole target pixels
-        glUniform2f(uniform_sub_grid,
-                    keep || grid_scale_x != 1.0f ? 1.0f : render_scale,
-                    keep ? 1.0f : render_scale);
-        glUniform2f(uniform_draw_offset, (float)offset.x / grid_scale_x,
-                    (float)offset.y);
-        glUniform2f(uniform_target_size, (float)ndc_size.w / grid_scale_x,
-                    (float)ndc_size.h);
+        Uni2f(uniform_sub_grid, uni.grid,
+              keep || grid_scale_x != 1.0f ? 1.0f : render_scale,
+              keep ? 1.0f : render_scale);
+        Uni2f(uniform_draw_offset, uni.offset, (float)offset.x / grid_scale_x,
+              (float)offset.y);
+        Uni2f(uniform_target_size, uni.target,
+              (float)ndc_size.w / grid_scale_x, (float)ndc_size.h);
         if (hd_over_count && fb_index >= 0) {
             Hd_OverDropShown(fb_index);
         }
@@ -3401,6 +3519,7 @@ void Draw_FlushBuffer(void) {
             n_vertices <= 4 && n_indices <= 6 &&
             hd_over_count < HD_OVER_MAX) {
             struct HdOver* o = &hd_over[hd_over_count++];
+            hd_live.stale = true;
             memcpy(o->v, vertex_buf, sizeof(*vertex_buf) * n_vertices);
             memcpy(o->idx, index_buf, sizeof(*index_buf) * n_indices);
             o->ni = n_indices;
@@ -3432,33 +3551,33 @@ void Draw_FlushBuffer(void) {
             }
         }
     }
-    glUniform1i(uniform_hd_on, keep ? 2 : hd_cur != NULL);
+    UniHdOn(keep ? 2 : hd_cur != NULL);
     if (keep) {
         const float map[4] = {(float)hd_keep.x, (float)hd_keep.y,
                               (float)hd_keep.w, (float)hd_keep.h};
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, keep_tex);
         glActiveTexture(GL_TEXTURE0);
-        glUniform4fv(uniform_hd_map, 1, map);
+        Uni4fv(uniform_hd_map, uni.map, map);
     } else if (hd_cur) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, hd_cur->tex);
         const GLint wrap = hd_cur->clamp[0] < 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        if (hd_files[hd_cur->file].wrap != wrap) {
+            hd_files[hd_cur->file].wrap = wrap;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        }
         glActiveTexture(GL_TEXTURE0);
-        glUniform4fv(uniform_hd_map, 1, hd_cur->map);
-        glUniform4fv(uniform_hd_clamp, 1, hd_cur->clamp);
+        Uni4fv(uniform_hd_map, uni.map, hd_cur->map);
+        Uni4fv(uniform_hd_clamp, uni.clamp, hd_cur->clamp);
         // a screen shader draws HD art at 1x: half a mip level keeps thin lines
-        glUniform1f(uniform_hd_bias, Fx_Active() ? -0.5f : 0.0f);
+        Uni1f(uniform_hd_bias, &uni.bias, Fx_Active() ? -0.5f : 0.0f);
     }
     DrawRuns(vertex_buf, index_buf, n_indices);
     if (fb_index >= 0) {
         InvalidateCanvas(
             &layout, fb_index, keep ? GetFbRect(fb_index) : scissor_rect);
-        glUniform2f(
-            uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
-        glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
         RestoreDrawTarget();
     } else {
         // a draw into VRAM: an HD rect under it no longer holds its upload
@@ -3487,36 +3606,51 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, vram_texture);
-    glUniform1f(uniform_flip_y, -1.0f);
-    glUniform2f(uniform_sub_grid, 1.0f, 1.0f); // window pixels: no PS1 grid
-    glUniform1i(uniform_hd_on, 1);
+    Uni1f(uniform_flip_y, &uni.flip, -1.0f);
+    Uni2f(uniform_sub_grid, uni.grid, 1.0f, 1.0f); // window pixels: no PS1 grid
+    UniHdOn(1);
     SetBlendMode(BLEND_ADD);
+    // one upload for all the entries, then only draws
+    static Vertex v[HD_OVER_MAX * 4];
+    static unsigned short idx[HD_OVER_MAX * 6];
+    int nv = 0, ni = 0;
     for (int i = 0; i < hd_over_count; i++) {
         struct HdOver* o = &hd_over[i];
         if (o->fb != fb) {
             continue;
         }
         o->shown = true;
+        hd_live.stale = true;
         if (o->hidden) {
             continue;
         }
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(o->v), o->v);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(o->idx), o->idx);
-        glUniform2f(uniform_draw_offset, o->offset[0], o->offset[1]);
-        glUniform2f(uniform_half_pixel, o->half[0], o->half[1]);
-        glUniform2f(uniform_target_size, o->target[0], o->target[1]);
+        memcpy(&v[nv], o->v, sizeof(o->v));
+        for (int k = 0; k < o->ni; k++) {
+            idx[ni + k] = (unsigned short)(o->idx[k] + nv);
+        }
+        nv += 4;
+        ni += o->ni;
+    }
+    if (ni) {
+        Stream_Upload(v, nv, idx, ni);
+    }
+    for (int i = 0, first = 0; i < hd_over_count; i++) {
+        struct HdOver* o = &hd_over[i];
+        if (o->fb != fb || o->hidden) {
+            continue;
+        }
+        Uni2f(uniform_draw_offset, uni.offset, o->offset[0], o->offset[1]);
+        Uni2f(uniform_half_pixel, uni.half, o->half[0], o->half[1]);
+        Uni2f(uniform_target_size, uni.target, o->target[0], o->target[1]);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, o->hd.tex);
         glActiveTexture(GL_TEXTURE0);
-        glUniform4fv(uniform_hd_map, 1, o->hd.map);
-        glUniform4fv(uniform_hd_clamp, 1, o->hd.clamp);
-        glUniform1f(uniform_hd_bias, 0.0f);
-        DrawIndices(0, o->ni);
+        Uni4fv(uniform_hd_map, uni.map, o->hd.map);
+        Uni4fv(uniform_hd_clamp, uni.clamp, o->hd.clamp);
+        Uni1f(uniform_hd_bias, &uni.bias, 0.0f);
+        DrawIndices(first, first + o->ni);
+        first += o->ni;
     }
-    glUniform1f(uniform_flip_y, 1.0f);
-    glUniform1i(uniform_hd_on, 0);
-    glUniform2f(uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
-    glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
 }
 
 // src describes the display for screen batches, otherwise the canvas or VRAM.
@@ -3534,9 +3668,9 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, vram_texture);
-    glUniform1f(uniform_flip_y, -1.0f);
-    glUniform2f(uniform_sub_grid, 1.0f, 1.0f); // window pixels: no PS1 grid
-    glUniform1i(uniform_hd_on, 0);
+    Uni1f(uniform_flip_y, &uni.flip, -1.0f);
+    Uni2f(uniform_sub_grid, uni.grid, 1.0f, 1.0f); // window pixels: no PS1 grid
+    UniHdOn(0);
     glEnable(GL_SCISSOR_TEST);
     const float sx = (float)vp.w / (float)src.w;
     const float sy = (float)vp.h / (float)src.h;
@@ -3546,6 +3680,7 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                    : fb < 0 && !SDL_HasRectIntersection(&pg->area, &src)) {
             continue;
         }
+        bool uploaded = false; // the whole page, at its first drawn batch
         for (int j = 0; j < pg->nb; j++) {
             const struct LateBatch* b = &pg->b[j];
             if ((b->scale > 0) != screen || (!screen && b->fb != fb)) {
@@ -3555,9 +3690,9 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
             if (b->scale > 0) { // units of scale display pixels
                 const float s = (float)b->scale;
                 glScissor(vp.x, vp.y, vp.w, vp.h);
-                glUniform2f(uniform_draw_offset, b->x / s, b->y / s);
-                glUniform2f(uniform_half_pixel, 0, 0);
-                glUniform2f(uniform_target_size, src.w / s, src.h / s);
+                Uni2f(uniform_draw_offset, uni.offset, b->x / s, b->y / s);
+                Uni2f(uniform_half_pixel, uni.half, 0, 0);
+                Uni2f(uniform_target_size, uni.target, src.w / s, src.h / s);
             } else {
                 // the clip in window pixels; window row 0 is at the bottom
                 const int x0 = vp.x + SDL_lroundf((b->clip.x - src.x) * sx);
@@ -3573,31 +3708,27 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                 }
                 glViewport(vp.x, vp.y, vp.w, vp.h);
                 glScissor(x0, y0, x1 - x0, y1 - y0);
-                glUniform2f(uniform_draw_offset,
-                            (float)(b->x - src.x) / b->grid,
-                            (float)(b->y - src.y));
-                glUniform2f(uniform_half_pixel,
-                            0.5f / ((float)internal_res * b->grid),
-                            0.5f / (float)internal_res);
-                glUniform2f(uniform_target_size, (float)src.w / b->grid,
-                            (float)src.h);
+                Uni2f(uniform_draw_offset, uni.offset,
+                      (float)(b->x - src.x) / b->grid, (float)(b->y - src.y));
+                Uni2f(uniform_half_pixel, uni.half,
+                      0.5f / ((float)internal_res * b->grid),
+                      0.5f / (float)internal_res);
+                Uni2f(uniform_target_size, uni.target, (float)src.w / b->grid,
+                      (float)src.h);
             }
-            glBufferSubData(GL_ARRAY_BUFFER, 0,
-                            (GLsizeiptr)(sizeof(Vertex) * (size_t)b->nv),
-                            &pg->v[b->v0]);
-            glBufferSubData(
-                GL_ELEMENT_ARRAY_BUFFER, 0,
-                (GLsizeiptr)(sizeof(unsigned short) * (size_t)b->ni),
-                &pg->i[b->i0]);
-            DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni);
+            if (!uploaded) {
+                Stream_Upload(pg->v, pg->nv, pg->i, pg->ni);
+                uploaded = true;
+            }
+            const int first = stream_first;
+            stream_first += b->i0;
+            DrawRuns(pg->v, &pg->i[b->i0], b->ni);
+            stream_first = first;
         }
     }
     glViewport(vp.x, vp.y, vp.w, vp.h);
     glDisable(GL_SCISSOR_TEST);
     glScissor(box[0], box[1], box[2], box[3]);
-    glUniform1f(uniform_flip_y, 1.0f);
-    glUniform2f(uniform_draw_offset, (float)draw_offset.x, (float)draw_offset.y);
-    glUniform2f(uniform_target_size, (float)VRAM_W, (float)VRAM_H);
 }
 
 static void Late_DrawScreen(int win_w, int win_h) {

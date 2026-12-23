@@ -54,6 +54,7 @@ typedef struct {
     const u8* mem; // the file bytes when linked in (Psyz_HdTexAddMem)
     size_t msize;
     GLuint tex;
+    GLint wrap; // the wrap mode tex has now
     int tw, th;
     size_t bytes;
     unsigned last_use, retry; // retry: no load before this frame
@@ -65,6 +66,7 @@ typedef struct {
     GLuint tex;
     float map[4];   // rect origin and size in texels, relative to the page
     float clamp[4]; // primitive UV box in PNG coordinates; x < 0: repeat
+    int file;       // of tex in hd_files, which may move
     bool over;      // mode 2: drawn again over the canvas at present
 } HdDraw;
 static bool hd_add_play;
@@ -72,6 +74,12 @@ static bool hd_add_play;
 static u16 hd_shadow[VRAM_W * VRAM_H]; // CPU copy of VRAM, kept from boot
 static HdRect hd_rects[HD_MAX_RECTS];
 static int hd_rect_count;
+// the rects that touch each 64x256 VRAM cell, one bit per rect, per depth:
+// Hd_MatchPrim then tests only the rects of its cell, not all of them
+_Static_assert(HD_MAX_RECTS <= 64, "one bit per rect");
+static uint64_t hd_cells[3][2][16];
+#define HD_CELL_X(x) MIN((x) / 64, 15)
+#define HD_CELL_Y(y) MIN((y) / 256, 1)
 static HdFile* hd_files;
 static int hd_count, hd_cap;
 static HdDraw hd_draw;
@@ -274,6 +282,12 @@ static int Hd_AddFile(const char* label, const char* name, const u8* mem,
         }
         r.dirty = true;
         hd_rects[hd_rect_count++] = r;
+        const int d = r.bpp == 4 ? 0 : r.bpp == 8 ? 1 : 2;
+        for (int y = HD_CELL_Y(r.y); y <= HD_CELL_Y(r.y + r.h - 1); y++) {
+            for (int x = HD_CELL_X(r.x); x <= HD_CELL_X(r.x + r.w - 1); x++) {
+                hd_cells[d][y][x] |= (uint64_t)1 << ri;
+            }
+        }
     }
     hd_rects[ri].play |= hd_add_play;
     for (i = 0; i < hd_count; i++) {
@@ -659,6 +673,7 @@ static bool Hd_Load(HdFile* f, bool async) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    f->wrap = GL_CLAMP_TO_EDGE;
     if (c->fmt) {
         // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, _DXT5_EXT: the stored mips
         const GLenum gf = c->fmt == 1 ? 0x83F1 : 0x83F3;
@@ -1096,7 +1111,13 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
     }
     bool have_clut = false;
     u32 clut_hash = 0;
-    for (int ri = 0; ri < hd_rect_count; ri++) {
+    // a rect that holds the box holds its first halfword, so it has a bit in
+    // that cell; the bits are walked in index order
+    uint64_t left = hd_cells[depth][HD_CELL_Y(hy0)][HD_CELL_X(hx0)];
+    for (int ri = 0; left; ri++, left >>= 1) {
+        if (!(left & 1)) {
+            continue;
+        }
         HdRect* r = &hd_rects[ri];
         if (r->bpp != bpp || hx0 < r->x || hx1 >= r->x + r->w || hy0 < r->y ||
             hy1 >= r->y + r->h || r->poisoned ||
@@ -1146,6 +1167,7 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             c[1] = c[3] = (c[1] + c[3]) / 2;
         }
         hd_draw.tex = f->tex;
+        hd_draw.file = (int)(f - hd_files);
         hd_draw.map[0] = ox;
         hd_draw.map[1] = oy;
         hd_draw.map[2] = sw;
