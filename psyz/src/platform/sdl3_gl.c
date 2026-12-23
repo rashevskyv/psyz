@@ -495,12 +495,23 @@ static GLuint Init_SetupShader() {
 
 #define FX_COUNT ((int)(sizeof(screen_shaders) / sizeof(screen_shaders[0])))
 static struct {
-    GLuint program; // 0 until the first use
-    GLint src_size, out_size, curve; // curve -1: the shader has none
-    bool failed;
+    GLuint program, pre, warp; // 0 until the first use, or none
+    GLint src_size, out_size; // of program
+    GLint pre_src_size;
+    bool plain, failed; // plain: one pass, the others cannot run
 } fx[FX_COUNT];
-static GLuint fx_tex, fx_fbo, fx_vao; // fx_tex: the game picture at 1x
-static int fx_w, fx_h;
+typedef struct {
+    GLuint tex, fbo;
+    int w, h;
+    GLenum format, filter;
+} FxImage;
+// fx_src: the game picture at 1x; fx_mid: the picture of the pre pass
+static FxImage fx_src, fx_mid, fx_warp;
+static GLuint fx_vao, fx_lanczos, fx_beam;
+static float fx_beam_f; // the filter step in fx_beam, 0: none yet
+static int fx_curve; // of the picture in fx_warp, -1: none yet
+// texture units nothing else binds
+enum { FX_UNIT_WARP = 5, FX_UNIT_BEAM, FX_UNIT_LANCZOS };
 
 // the RetroArch preset (PSYZ_SHADER_PRESET): what is asked for, and whether
 // Glslp_Load has run for it (also a failed one: no retry every frame)
@@ -585,11 +596,10 @@ static bool Fx_Active(void) {
 
 int Psyz_ShaderOn(void) { return Fx_Active(); }
 
-static bool Fx_Build(int i) {
-    const GLuint vs =
-        Init_CompileShader(screen_shaders[i].vert, GL_VERTEX_SHADER);
-    const GLuint fs =
-        Init_CompileShader(screen_shaders[i].frag, GL_FRAGMENT_SHADER);
+// 0 when it does not build
+static GLuint Fx_Link(const char* vert, const char* frag, const char* name) {
+    const GLuint vs = Init_CompileShader(vert, GL_VERTEX_SHADER);
+    const GLuint fs = Init_CompileShader(frag, GL_FRAGMENT_SHADER);
     const GLuint program = glCreateProgram();
     glAttachShader(program, vs);
     glAttachShader(program, fs);
@@ -603,47 +613,131 @@ static bool Fx_Build(int i) {
     if (!vs_ok || !fs_ok || !linked) {
         char log[512] = "";
         glGetProgramInfoLog(program, sizeof(log), NULL, log);
-        ERRORF("screen shader %s failed: %s", screen_shaders[i].name, log);
+        ERRORF("screen shader %s failed: %s", name, log);
         glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
+// a new texture, bound to the active unit
+static GLuint Fx_Texture(GLint filter) {
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    return tex;
+}
+
+// leaves the program and the texture of unit 0 changed
+static bool Fx_Build(int i) {
+    const char* name = screen_shaders[i].name;
+    const bool passes = screen_shaders[i].pre && !fx[i].plain;
+    const GLuint program = Fx_Link(
+        fx[i].plain ? screen_shaders[i].plain_vert : screen_shaders[i].vert,
+        fx[i].plain ? screen_shaders[i].plain_frag : screen_shaders[i].frag,
+        name);
+    if (!program) {
         return false;
     }
     fx[i].program = program;
     fx[i].src_size = glGetUniformLocation(program, "u_src_size");
     fx[i].out_size = glGetUniformLocation(program, "u_out_size");
-    fx[i].curve = glGetUniformLocation(program, "u_curve");
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "u_warp"), FX_UNIT_WARP);
+    glUniform1i(glGetUniformLocation(program, "u_lanczos"), FX_UNIT_LANCZOS);
+    glUniform1i(glGetUniformLocation(program, "u_beam"), FX_UNIT_BEAM);
+    if (passes) {
+        fx[i].pre = Fx_Link(fx_vert, screen_shaders[i].pre, name);
+        if (!fx[i].pre) {
+            return false;
+        }
+        fx[i].pre_src_size = glGetUniformLocation(fx[i].pre, "u_src_size");
+        glUseProgram(fx[i].pre);
+        glUniform1i(
+            glGetUniformLocation(fx[i].pre, "u_lanczos"), FX_UNIT_LANCZOS);
+    }
+    if (passes && screen_shaders[i].warp) {
+        fx[i].warp = Fx_Link(fx_geom_vert, screen_shaders[i].warp, name);
+        if (!fx[i].warp) {
+            return false;
+        }
+    }
+    if (passes && !fx_lanczos) {
+        float table[FX_LANCZOS_N * 4];
+        fx_lanczos_table(table);
+        fx_lanczos = Fx_Texture(GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, FX_LANCZOS_N, 1, 0, GL_RGBA,
+                     GL_FLOAT, table);
+    }
     return true;
 }
 
-// leaves the texture of unit 0 and the draw framebuffer changed
-static bool Fx_Target(int w, int h) {
-    if (fx_fbo && fx_w == w && fx_h == h) {
+// a w x h render target in *t; false when the driver cannot draw to the format.
+// Leaves the texture of unit 0 and the draw framebuffer changed.
+static bool Fx_Image(FxImage* t, GLenum format, int w, int h) {
+    if (t->fbo && t->w == w && t->h == h && t->format == format) {
         return true;
     }
-    if (!fx_fbo) {
-        glGenTextures(1, &fx_tex);
-        glGenFramebuffers(1, &fx_fbo);
+    if (!t->fbo) {
+        t->tex = Fx_Texture(GL_NEAREST);
+        t->filter = GL_NEAREST;
+        glGenFramebuffers(1, &t->fbo);
     }
-    glBindTexture(GL_TEXTURE_2D, fx_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                 NULL);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_fbo);
+    glBindTexture(GL_TEXTURE_2D, t->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0,
+                 format == GL_RG32F ? GL_RG : GL_RGBA,
+                 format == GL_RGBA8 ? GL_UNSIGNED_BYTE : GL_FLOAT, NULL);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, fx_tex, 0);
+                           GL_TEXTURE_2D, t->tex, 0);
     const bool ok = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) ==
                     GL_FRAMEBUFFER_COMPLETE;
-    fx_w = ok ? w : 0;
-    fx_h = ok ? h : 0;
+    t->w = ok ? w : 0;
+    t->h = ok ? h : 0;
+    t->format = format;
     return ok;
+}
+
+// one triangle over a w x h target
+static void Fx_Pass(GLuint fbo, int x, int y, int w, int h) {
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glViewport(x, y, w, h);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// the program and the targets of shader i; false when the driver cannot
+static bool Fx_Ready(int i, int gw, int gh, SDL_Rect d) {
+    if (!(fx[i].program || Fx_Build(i)) ||
+        !Fx_Image(&fx_src, GL_RGBA8, gw, gh)) {
+        return false;
+    }
+    if (!screen_shaders[i].pre || fx[i].plain) {
+        return true;
+    }
+    const bool warp = screen_shaders[i].warp;
+    if (!Fx_Image(
+            &fx_mid, warp ? GL_RGBA32F : GL_RGBA16F, warp ? gw : d.w, gh)) {
+        return false;
+    }
+    if (!warp) {
+        return true;
+    }
+    if (fx_warp.w != d.w || fx_warp.h != d.h) {
+        fx_curve = -1;
+    }
+    return Fx_Image(&fx_warp, GL_RG32F, d.w, d.h);
 }
 
 // The present through the screen shader, in place of the blit to the window.
 // s: texels of src_fbo, row s.y is the top of the picture; gw x gh: its size
 // in game pixels; d: window coordinates, y from the bottom. Expects the
 // scissor off; leaves src_fbo to read, the window to draw and the other state
-// as it was. False, with that framebuffer and texture state, when the shader
-// is off or cannot run.
+// as it was (FX_UNIT_* keep their textures). False, with that framebuffer and
+// texture state, when the shader is off or cannot run.
 static bool Fx_Present(
     GLuint src_fbo, SDL_Rect s, int gw, int gh, SDL_Rect d) {
     if (!Fx_Active() || s.w <= 0 || s.h <= 0 || gw <= 0 || gh <= 0 ||
@@ -657,45 +751,91 @@ static bool Fx_Present(
     GLint texture, program, vao, vp[4];
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
-    bool ok = fx[i].program || Fx_Build(i);
-    if (ok && !Fx_Target(gw, gh)) {
-        ERRORF("screen shader %s: no %dx%d framebuffer", screen_shaders[i].name,
-               gw, gh);
-        ok = false;
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    bool ok = Fx_Ready(i, gw, gh, d);
+    if (!ok && screen_shaders[i].pre && !fx[i].plain) {
+        ERRORF("screen shader %s: one pass only", screen_shaders[i].name);
+        glDeleteProgram(fx[i].program);
+        glDeleteProgram(fx[i].pre);
+        glDeleteProgram(fx[i].warp);
+        fx[i].program = fx[i].pre = fx[i].warp = 0;
+        fx[i].plain = true;
+        ok = Fx_Ready(i, gw, gh, d);
     }
+    const bool passes = screen_shaders[i].pre && !fx[i].plain;
+    const bool warp = passes && screen_shaders[i].warp;
     if (!ok) {
+        ERRORF("screen shader %s cannot run", screen_shaders[i].name);
         fx[i].failed = true; // no retry every frame
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glUseProgram(program);
         glBindTexture(GL_TEXTURE_2D, texture);
         return false;
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fx_src.fbo);
     glBlitFramebuffer(s.x, s.y, s.x + s.w, s.y + s.h, 0, 0, gw, gh,
                       GL_COLOR_BUFFER_BIT,
                       s.w == gw && s.h == gh ? GL_NEAREST : GL_LINEAR);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glGetIntegerv(GL_VIEWPORT, vp);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
-    glViewport(d.x, d.y, d.w, d.h);
     glDisable(GL_BLEND);
     if (!fx_vao) {
         glGenVertexArrays(1, &fx_vao);
     }
     glBindVertexArray(fx_vao);
+    if (warp) {
+        if (fx_curve != Psyz_ShaderCurve) {
+            fx_curve = Psyz_ShaderCurve;
+            glUseProgram(fx[i].warp);
+            glUniform2f(glGetUniformLocation(fx[i].warp, "u_out_size"),
+                        (float)d.w, (float)d.h);
+            glUniform1f(glGetUniformLocation(fx[i].warp, "u_curve"),
+                        (float)fx_curve / 100.0f);
+            Fx_Pass(fx_warp.fbo, 0, 0, d.w, d.h);
+        }
+        glActiveTexture(GL_TEXTURE0 + FX_UNIT_WARP);
+        glBindTexture(GL_TEXTURE_2D, fx_warp.tex);
+        glActiveTexture(GL_TEXTURE0 + FX_UNIT_BEAM);
+        if (!fx_beam) {
+            fx_beam = Fx_Texture(GL_LINEAR);
+            fx_beam_f = 0;
+        }
+        glBindTexture(GL_TEXTURE_2D, fx_beam);
+        const float f = (float)gh / (float)d.h;
+        if (f != fx_beam_f) {
+            fx_beam_f = f;
+            static float table[FX_BEAM_N * FX_BEAM_N];
+            fx_beam_table(table, f);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, FX_BEAM_N, FX_BEAM_N, 0,
+                         GL_RED, GL_FLOAT, table);
+        }
+    }
+    if (passes) {
+        glActiveTexture(GL_TEXTURE0 + FX_UNIT_LANCZOS);
+        glBindTexture(GL_TEXTURE_2D, fx_lanczos);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, fx_src.tex);
+    if (fx_src.filter != screen_shaders[i].filter) {
+        fx_src.filter = screen_shaders[i].filter;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fx_src.filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, fx_src.filter);
+    }
+    if (passes) {
+        glUseProgram(fx[i].pre);
+        glUniform2f(fx[i].pre_src_size, (float)gw, (float)gh);
+        Fx_Pass(fx_mid.fbo, 0, 0, fx_mid.w, fx_mid.h);
+        glBindTexture(GL_TEXTURE_2D, fx_mid.tex);
+    }
     glUseProgram(fx[i].program);
-    glBindTexture(GL_TEXTURE_2D, fx_tex);
-    glTexParameteri(
-        GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screen_shaders[i].filter);
-    glTexParameteri(
-        GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screen_shaders[i].filter);
     glUniform2f(fx[i].src_size, (float)gw, (float)gh);
     glUniform2f(fx[i].out_size, (float)d.w, (float)d.h);
-    if (fx[i].curve >= 0) {
-        glUniform1f(fx[i].curve, (float)Psyz_ShaderCurve / 100.0f);
+    if (fx[i].plain) {
+        glUniform1f(glGetUniformLocation(fx[i].program, "u_curve"),
+                    (float)Psyz_ShaderCurve / 100.0f);
     }
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    Fx_Pass(0, d.x, d.y, d.w, d.h);
     glEnable(GL_BLEND);
     glBindVertexArray(vao);
     glUseProgram(program);
@@ -707,21 +847,21 @@ static bool Fx_Present(
 static void Fx_Reset(void) {
     Fx_PresetFree();
     for (int i = 0; i < FX_COUNT; i++) {
-        if (fx[i].program) {
-            glDeleteProgram(fx[i].program);
-        }
+        glDeleteProgram(fx[i].program); // 0 is ignored
+        glDeleteProgram(fx[i].pre);
+        glDeleteProgram(fx[i].warp);
     }
     memset(fx, 0, sizeof(fx));
-    if (fx_fbo) {
-        glDeleteFramebuffers(1, &fx_fbo);
-        glDeleteTextures(1, &fx_tex);
-        fx_fbo = fx_tex = 0;
-        fx_w = fx_h = 0;
+    FxImage* images[] = {&fx_src, &fx_mid, &fx_warp};
+    for (int i = 0; i < 3; i++) {
+        glDeleteFramebuffers(1, &images[i]->fbo);
+        glDeleteTextures(1, &images[i]->tex);
+        memset(images[i], 0, sizeof(*images[i]));
     }
-    if (fx_vao) {
-        glDeleteVertexArrays(1, &fx_vao);
-        fx_vao = 0;
-    }
+    glDeleteTextures(1, &fx_lanczos);
+    glDeleteTextures(1, &fx_beam);
+    glDeleteVertexArrays(1, &fx_vao);
+    fx_lanczos = fx_beam = fx_vao = 0;
 }
 
 static PsyzOverlayInitCB_SDL3GL overlay_init_cb;

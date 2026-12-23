@@ -9,6 +9,10 @@
 #ifndef SCREEN_SHADERS_H
 #define SCREEN_SHADERS_H
 
+#define FX_STR_(x) #x
+#define FX_STR(x) FX_STR_(x)
+#define FX_LANCZOS_N 1024 // entries of fx_lanczos_table
+
 // uv: 0..1 over the picture, v = 0 is its TOP row; u_src: the game picture at
 // 1x; u_src_size: its size in game pixels; u_out_size: its size on the screen
 // in window pixels
@@ -239,6 +243,28 @@ static const char fx_easymode[] = {
 // folded, no interlace, saturation 1, overscan 100 and the unused paths left
 // out); the aspect follows the picture on screen, not a fixed 4:3. The radius
 // R is 2 / u_curve; u_curve 0 takes the flat (CURVATURE off) path.
+// Changed for speed, same picture: the input gamma is a pass over the source
+// (fx_geom_lin), the curvature is a pass done once per output size and curve
+// (fx_geom_warp), the Lanczos weights and the beam profile (the sum of its 3
+// samples) are tables.
+// the Lanczos2 weights of 4 texels at FX_LANCZOS_N positions 0..1
+static void fx_lanczos_table(float* t) {
+    for (int i = 0; i < FX_LANCZOS_N; i++, t += 4) {
+        const float x = (float)i / (FX_LANCZOS_N - 1);
+        const float at[4] = {1.0f + x, x, 1.0f - x, 2.0f - x};
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            float c = 3.141592653589f * at[k];
+            c = c > 1e-5f ? c : -c > 1e-5f ? -c : 1e-5f;
+            t[k] = 2.0f * SDL_sinf(c) * SDL_sinf(c / 2.0f) / (c * c);
+            sum += t[k];
+        }
+        for (int k = 0; k < 4; k++) {
+            t[k] /= sum;
+        }
+    }
+}
+
 #define FX_GEOM_COMMON                                                         \
     "uniform float u_curve;\n"                                                 \
     "#define d 1.6\n"                                                          \
@@ -300,7 +326,29 @@ static const char fx_geom_vert[] = {
     "    stretch = u_curve > 0.0 ? maxscale() : vec3(0.0);\n"
     "}\n"};
 
-static const char fx_geom[] = {
+#define FX_BEAM_N 128
+// the beam of a scanline by the distance y from its centre and its colour,
+// both 0..1; f = src_h / out_h, the step of the 3x oversampling. The other
+// scanline of a pixel reads the same table at 1 - y.
+static void fx_beam_table(float* t, float f) {
+    for (int j = 0; j < FX_BEAM_N; j++) {
+        const float col = (float)j / (FX_BEAM_N - 1);
+        const float wid = 2.0f + 2.0f * SDL_powf(col, 4.0f);
+        const float at_half = SDL_powf(0.5f * wid, -0.5f);
+        for (int i = 0; i < FX_BEAM_N; i++) {
+            const float y = (float)i / (FX_BEAM_N - 1);
+            const float at[3] = {y, y + f / 3.0f, SDL_fabsf(y - f / 3.0f)};
+            float sum = 0.0f;
+            for (int k = 0; k < 3; k++) {
+                sum += SDL_expf(-SDL_powf(at[k] / 0.3f * at_half, wid));
+            }
+            *t++ = sum * (1.4f / 3.0f) / (0.6f + 0.2f * wid);
+        }
+    }
+}
+
+// the whole shader in one pass, for drivers without float render targets
+static const char fx_geom_plain[] = {
     FX_HEAD
     "in vec3 stretch;\n"
     FX_GEOM_COMMON
@@ -381,18 +429,113 @@ static const char fx_geom[] = {
     "    o_color = vec4(mul_res, 1.0);\n"
     "}\n"};
 
+// interpolation in linear gamma: the source once per texel, for fx_geom
+static const char fx_geom_lin[] = {
+    FX_HEAD
+    "#define CRTgamma 2.4\n"
+    "void main() {\n"
+    "    vec3 c = texelFetch(u_src, ivec2(gl_FragCoord.xy), 0).rgb;\n"
+    "    o_color = vec4(pow(c, vec3(CRTgamma)), 1.0);\n"
+    "}\n"};
+
+// where in the picture each output pixel looks; after fx_geom_vert
+static const char fx_geom_warp[] = {
+    FX_HEAD
+    "in vec3 stretch;\n"
+    FX_GEOM_COMMON
+    "vec2 transform(vec2 coord) {\n"
+    "    if (u_curve <= 0.0) return coord;\n"
+    "    coord = (coord - vec2(0.5)) * aspect * stretch.z + stretch.xy;\n"
+    "    return bkwtrans(coord) / aspect + vec2(0.5);\n"
+    "}\n"
+    "void main() {\n"
+    "    o_color = vec4(transform(uv * 1.0001), 0.0, 1.0);\n"
+    "}\n"};
+
+// u_src: the picture of fx_geom_lin; u_warp: the one of fx_geom_warp
+static const char fx_geom[] = {
+    FX_HEAD
+    "uniform sampler2D u_warp;\n"
+    "uniform sampler2D u_lanczos;\n"
+    "#define aspect vec2(1.0, u_out_size.y / u_out_size.x)\n"
+    "#define monitorgamma 2.2\n"
+    "#define cornersize 0.03\n"
+    "#define cornersmooth 1000.0\n"
+    "#define DOTMASK 0.3\n"
+    "float corner(vec2 coord) {\n"
+    "    coord = min(coord, vec2(1.0) - coord) * aspect;\n"
+    "    vec2 cdist = vec2(cornersize);\n"
+    "    coord = (cdist - min(coord, cdist));\n"
+    "    float dist = sqrt(dot(coord, coord));\n"
+    "    return clamp((cdist.x - dist) * cornersmooth, 0.0, 1.0) * 1.0001;\n"
+    "}\n"
+    "uniform sampler2D u_beam;\n"
+    "vec3 beam(float y, vec3 col) {\n"
+    "    float n = float(" FX_STR(FX_BEAM_N) ");\n"
+    "    vec3 v = (col * (n - 1.0) + 0.5) / n;\n"
+    "    float x = (y * (n - 1.0) + 0.5) / n;\n"
+    "    return vec3(texture(u_beam, vec2(x, v.r)).r,\n"
+    "                texture(u_beam, vec2(x, v.g)).r,\n"
+    "                texture(u_beam, vec2(x, v.b)).r);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 one = 1.0 / u_src_size;\n"
+    "    float mod_factor = uv.x * u_out_size.x;\n"
+    "    vec2 xy = texture(u_warp, vec2(uv.x, 1.0 - uv.y)).xy;\n"
+    "    float cval = corner(xy);\n"
+    "    vec2 ratio_scale = xy * u_src_size - vec2(0.5);\n"
+    "    vec2 uv_ratio = fract(ratio_scale);\n"
+    // snap to the centre of the underlying texel
+    "    xy = (floor(ratio_scale) + vec2(0.5)) / u_src_size;\n"
+    // Lanczos2 kernel over the texels of a scanline
+    "    float at = uv_ratio.x * float(" FX_STR(FX_LANCZOS_N) " - 1);\n"
+    "    ivec2 i = ivec2(min(int(at), " FX_STR(FX_LANCZOS_N) " - 2), 0);\n"
+    "    vec4 coeffs = mix(texelFetch(u_lanczos, i, 0),\n"
+    "        texelFetch(u_lanczos, i + ivec2(1, 0), 0), at - float(i.x));\n"
+    "    vec3 col = clamp(mat4x3(\n"
+    "        textureOffset(u_src, xy, ivec2(-1, 0)).rgb,\n"
+    "        texture(u_src, xy).rgb,\n"
+    "        textureOffset(u_src, xy, ivec2(1, 0)).rgb,\n"
+    "        textureOffset(u_src, xy, ivec2(2, 0)).rgb) * coeffs, 0.0, 1.0);\n"
+    "    xy.y += one.y;\n"
+    "    vec3 col2 = clamp(mat4x3(\n"
+    "        textureOffset(u_src, xy, ivec2(-1, 0)).rgb,\n"
+    "        texture(u_src, xy).rgb,\n"
+    "        textureOffset(u_src, xy, ivec2(1, 0)).rgb,\n"
+    "        textureOffset(u_src, xy, ivec2(2, 0)).rgb) * coeffs, 0.0, 1.0);\n"
+    "    vec3 weights = beam(uv_ratio.y, col);\n"
+    "    vec3 weights2 = beam(1.0 - uv_ratio.y, col2);\n"
+    "    vec3 mul_res = (col * weights + col2 * weights2) * cval;\n"
+    // dot mask: output pixels alternate green and magenta
+    "    vec3 dotMaskWeights = mix(\n"
+    "        vec3(1.0, 1.0 - DOTMASK, 1.0),\n"
+    "        vec3(1.0 - DOTMASK, 1.0, 1.0 - DOTMASK),\n"
+    "        floor(mod(mod_factor, 2.0)));\n"
+    "    mul_res *= dotMaskWeights;\n"
+    "    mul_res = pow(mul_res, vec3(1.0 / monitorgamma));\n"
+    "    o_color = vec4(mul_res, 1.0);\n"
+    "}\n"};
+
 // the order of Psyz_Shader, from 1
 static const struct {
     const char* name;
     const char* vert;
     const char* frag;
     GLenum filter; // of the source texture
+    // a pass before frag, which then reads its picture: RGBA32F of the size of
+    // the source when warp is set, else RGBA16F of out_w x src_h
+    const char* pre;
+    const char* warp; // an RG32F picture of the output size, after geom_vert
+    // used when the passes cannot run
+    const char* plain_vert;
+    const char* plain_frag;
 } screen_shaders[] = {
     {"scanlines", fx_vert, fx_scanlines, GL_NEAREST},
     {"lcd", fx_vert, fx_lcd, GL_NEAREST},
     {"zfast", fx_vert, fx_zfast, GL_LINEAR},
     {"easymode", fx_vert, fx_easymode, GL_NEAREST},
-    {"geom", fx_geom_vert, fx_geom, GL_NEAREST},
+    {"geom", fx_vert, fx_geom, GL_NEAREST, fx_geom_lin, fx_geom_warp,
+     fx_geom_vert, fx_geom_plain},
 };
 
 #endif
