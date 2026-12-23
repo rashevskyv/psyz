@@ -191,6 +191,14 @@ extern int Psyz_Shader;
 extern int Psyz_ShaderCurve;
 
 /**
+ * @brief Non-zero: the window is 1920x1080, also on a handheld Switch
+ *
+ * Set before the window exists (a speed test argument). The system scales
+ * the picture down to the panel. Fullscreen stays off. SDL3 backends.
+ */
+extern int Psyz_Front1080;
+
+/**
  * @brief Non-zero while a screen shader draws the present (sdl3_gl only)
  */
 int Psyz_ShaderOn(void);

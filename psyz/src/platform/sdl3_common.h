@@ -72,6 +72,7 @@ static bool present_linear = false; // Psyz_VideoSetLinearPresent
 static bool skip_present = false;   // Psyz_VideoSkipPresent
 int Psyz_Shader;                    // psyz/video.h
 int Psyz_ShaderCurve = 100;         // psyz/video.h
+int Psyz_Front1080;                 // psyz/video.h
 
 #ifdef __SWITCH__
 // The window is the whole screen: 1280x720 handheld, 1920x1080 docked.
@@ -84,12 +85,12 @@ static int DefaultFrontSize(bool height) {
     }
     return height ? mode->h : mode->w;
 }
-#define DEFAULT_FRONT_W DefaultFrontSize(false)
-#define DEFAULT_FRONT_H DefaultFrontSize(true)
+#define DEFAULT_FRONT_W (Psyz_Front1080 ? 1920 : DefaultFrontSize(false))
+#define DEFAULT_FRONT_H (Psyz_Front1080 ? 1080 : DefaultFrontSize(true))
 #else
 // 16:9, like the Switch screen; 720 = 3 x 240 keeps integer scaling
-#define DEFAULT_FRONT_W 1280
-#define DEFAULT_FRONT_H 720
+#define DEFAULT_FRONT_W (Psyz_Front1080 ? 1920 : 1280)
+#define DEFAULT_FRONT_H (Psyz_Front1080 ? 1080 : 720)
 #endif
 
 typedef struct {
@@ -1334,7 +1335,8 @@ void Psyz_PadsPoll(void) {
 // desktop's refresh rate stay as they are. A hidden window takes the flag
 // when it is shown, so no sync then.
 static void SetFullScreen(bool isFullscreen) {
-    if (!sdl3_window) {
+    // fullscreen takes the display's size: not with a forced 1920x1080
+    if (!sdl3_window || Psyz_Front1080) {
         return;
     }
     if (is_fullscreen == isFullscreen) {
@@ -1410,6 +1412,13 @@ static void PollEvents(void) {
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             SDL_GetWindowSizeInPixels(
                 sdl3_window, &wnd_size_in_pixels.w, &wnd_size_in_pixels.h);
+#ifdef __SWITCH__
+            // SDL's Switch driver sets 720p or 1080p on a dock change
+            if (Psyz_Front1080 && (wnd_size_in_pixels.w != 1920 ||
+                                   wnd_size_in_pixels.h != 1080)) {
+                SetWindowSizeInPixels(1920, 1080);
+            }
+#endif
             break;
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
         case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
