@@ -132,7 +132,20 @@ static const char fx_zfast[] = {
 // libretro glsl-shaders, crt-easymode.glsl.
 // Changed: ported to this head; the parameter defaults are constants, Lanczos
 // only, no scan line cut-off by height (400, the picture is 240 high).
-static const char fx_easymode[] = {
+// Changed for speed, same picture: the horizontal filter is a pass of its own
+// (fx_easymode_h, out_w x src_h) with the Lanczos weights from a table; the
+// dilation and the input gamma of these defaults are c * c.
+// half-circle s-curve on the distance: sharper interpolation
+#define FX_EASYMODE_CURVE                                                      \
+    "float curve_distance(float x, float sharp) {\n"                           \
+    "    float x_step = step(0.5, x);\n"                                       \
+    "    float curve = 0.5 - sqrt(0.25 - (x - x_step) * (x - x_step)) *\n"     \
+    "                            sign(0.5 - x);\n"                             \
+    "    return mix(x, curve, sharp);\n"                                       \
+    "}\n"
+
+// the whole shader in one pass, for drivers without float render targets
+static const char fx_easymode_plain[] = {
     FX_HEAD
     "#define SHARPNESS_H 0.5\n"
     "#define SHARPNESS_V 1.0\n"
@@ -211,6 +224,81 @@ static const char fx_easymode[] = {
     "    else if (dot_no == 1) mask_weight = vec3(mask, 1.0, mask);\n"
     "    else mask_weight = vec3(mask, mask, 1.0);\n"
     "    col2 = col.rgb;\n"
+    "    col *= vec3(scan_weight);\n"
+    "    col = mix(col, col2, scan_bright);\n"
+    "    col *= mask_weight;\n"
+    "    col = pow(col, vec3(1.0 / GAMMA_OUTPUT));\n"
+    "    o_color = vec4(col * BRIGHT_BOOST, 1.0);\n"
+    "}\n"};
+
+static const char fx_easymode_h[] = {
+    FX_HEAD
+    "uniform sampler2D u_lanczos;\n"
+    "#define SHARPNESS_H 0.5\n"
+    FX_EASYMODE_CURVE
+    "void main() {\n"
+    "    float pix_x = uv.x * u_src_size.x - 0.5;\n"
+    "    vec2 co = vec2((floor(pix_x) + 0.5) / u_src_size.x,\n"
+    "                   gl_FragCoord.y / u_src_size.y);\n"
+    "    float at = curve_distance(fract(pix_x), SHARPNESS_H * SHARPNESS_H) *\n"
+    "               float(" FX_STR(FX_LANCZOS_N) " - 1);\n"
+    "    ivec2 i = ivec2(min(int(at), " FX_STR(FX_LANCZOS_N) " - 2), 0);\n"
+    "    vec4 coeffs = mix(texelFetch(u_lanczos, i, 0),\n"
+    "        texelFetch(u_lanczos, i + ivec2(1, 0), 0), at - float(i.x));\n"
+    "    mat4x3 m = mat4x3(\n"
+    "        textureOffset(u_src, co, ivec2(-1, 0)).rgb,\n"
+    "        texture(u_src, co).rgb,\n"
+    "        textureOffset(u_src, co, ivec2(1, 0)).rgb,\n"
+    "        textureOffset(u_src, co, ivec2(2, 0)).rgb);\n"
+    "    m = matrixCompMult(m, m);\n"
+    "    o_color = vec4(clamp(m * coeffs, min(m[1], m[2]), max(m[1], m[2])),\n"
+    "                   1.0);\n"
+    "}\n"};
+
+// u_src: the picture of fx_easymode_h
+static const char fx_easymode[] = {
+    FX_HEAD
+    "#define SHARPNESS_V 1.0\n"
+    "#define MASK_STRENGTH 0.3\n"
+    "#define MASK_DOT_WIDTH 1.0\n"
+    "#define MASK_DOT_HEIGHT 1.0\n"
+    "#define MASK_STAGGER 0.0\n"
+    "#define MASK_SIZE 1.0\n"
+    "#define SCANLINE_STRENGTH 1.0\n"
+    "#define SCANLINE_BEAM_WIDTH_MIN 1.5\n"
+    "#define SCANLINE_BEAM_WIDTH_MAX 1.5\n"
+    "#define SCANLINE_BRIGHT_MIN 0.35\n"
+    "#define SCANLINE_BRIGHT_MAX 0.65\n"
+    "#define GAMMA_OUTPUT 1.8\n"
+    "#define BRIGHT_BOOST 1.2\n"
+    "#define PI 3.141592653589\n"
+    FX_EASYMODE_CURVE
+    "void main() {\n"
+    "    float pix_y = uv.y * u_src_size.y - 0.5;\n"
+    "    vec2 co = vec2(uv.x, (floor(pix_y) + 0.5) / u_src_size.y);\n"
+    "    vec3 col = mix(texture(u_src, co).rgb,\n"
+    "                   textureOffset(u_src, co, ivec2(0, 1)).rgb,\n"
+    "                   curve_distance(fract(pix_y), SHARPNESS_V));\n"
+    "    float luma = dot(vec3(0.2126, 0.7152, 0.0722), col);\n"
+    "    float bright = (max(col.r, max(col.g, col.b)) + luma) * 0.5;\n"
+    "    float scan_bright = clamp(bright, SCANLINE_BRIGHT_MIN,\n"
+    "                              SCANLINE_BRIGHT_MAX);\n"
+    "    float scan_beam = clamp(bright * SCANLINE_BEAM_WIDTH_MAX,\n"
+    "                            SCANLINE_BEAM_WIDTH_MIN,\n"
+    "                            SCANLINE_BEAM_WIDTH_MAX);\n"
+    "    float scan_weight = 1.0 -\n"
+    "        pow(cos(uv.y * 2.0 * PI * u_src_size.y) * 0.5 + 0.5, scan_beam) *\n"
+    "        SCANLINE_STRENGTH;\n"
+    "    float mask = 1.0 - MASK_STRENGTH;\n"
+    "    vec2 mod_fac = floor(uv * u_out_size /\n"
+    "                         vec2(MASK_SIZE, MASK_DOT_HEIGHT * MASK_SIZE));\n"
+    "    int dot_no = int(mod((mod_fac.x + mod(mod_fac.y, 2.0) * MASK_STAGGER) /\n"
+    "                             MASK_DOT_WIDTH, 3.0));\n"
+    "    vec3 mask_weight;\n"
+    "    if (dot_no == 0) mask_weight = vec3(1.0, mask, mask);\n"
+    "    else if (dot_no == 1) mask_weight = vec3(mask, 1.0, mask);\n"
+    "    else mask_weight = vec3(mask, mask, 1.0);\n"
+    "    vec3 col2 = col;\n"
     "    col *= vec3(scan_weight);\n"
     "    col = mix(col, col2, scan_bright);\n"
     "    col *= mask_weight;\n"
@@ -533,7 +621,8 @@ static const struct {
     {"scanlines", fx_vert, fx_scanlines, GL_NEAREST},
     {"lcd", fx_vert, fx_lcd, GL_NEAREST},
     {"zfast", fx_vert, fx_zfast, GL_LINEAR},
-    {"easymode", fx_vert, fx_easymode, GL_NEAREST},
+    {"easymode", fx_vert, fx_easymode, GL_NEAREST, fx_easymode_h, NULL,
+     fx_vert, fx_easymode_plain},
     {"geom", fx_vert, fx_geom, GL_NEAREST, fx_geom_lin, fx_geom_warp,
      fx_geom_vert, fx_geom_plain},
 };
