@@ -15,8 +15,8 @@
 // The Lanczos2 weights of 4 texels, for x in 0..1. The sines of the 4 kernels
 // share a factor that the normalisation removes, and each kernel is multiplied
 // by (x (1+x) (1-x) (2-x))^2: one sin, one cos and one division in all. No
-// table: an RGBA32F fetch is a quarter rate one on the Switch 1, and an RGBA16F
-// table was further from the old picture.
+// table: a 128-bit RGBA32F fetch is slower than a 64-bit one on Maxwell, and an
+// RGBA16F table was further from the old picture.
 #define FX_LANCZOS                                                             \
     "vec4 lanczos(float x) {\n"                                                \
     "    x = clamp(x, 1e-5, 1.0 - 1e-5);\n"                                    \
