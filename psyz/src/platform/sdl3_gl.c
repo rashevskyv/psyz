@@ -52,6 +52,12 @@ static struct HdOver {
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
+// the box of the entries of framebuffer fb that a primitive can still hide, or
+// a bigger one. Each new entry must set stale; the other changes only shrink it
+static struct {
+    int fb, x0, y0, x1, y1;
+    bool stale;
+} hd_live = {.stale = true};
 
 // a new frame in framebuffer fb: the entries shown from it go
 // semi-transparent B+F or B+F/4 (abr 1 or 3): the canvas copy and the
@@ -68,6 +74,7 @@ static void Hd_OverDropShown(int fb) {
         }
     }
     hd_over_count = n;
+    hd_live.stale = true;
 }
 
 // Psyz_VideoSetLate: a late pass never reaches VRAM or a canvas. Its
@@ -1396,6 +1403,7 @@ static void Late_DrawScreen(int win_w, int win_h);
 static void PlatformBackend_SkipPresent(void) {
     for (int i = 0; i < hd_over_count; i++) {
         hd_over[i].shown = true;
+        hd_live.stale = true;
     }
 }
 
@@ -1974,6 +1982,25 @@ static void Hd_OverHide(const Vertex* v, int nv) {
     // the framebuffer this primitive goes to (the batch flushes on an area
     // change); entries of the other one wait for their present
     const int fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
+    if (hd_live.stale || hd_live.fb != fb) {
+        hd_live.fb = fb;
+        hd_live.stale = false;
+        hd_live.x0 = hd_live.y0 = INT_MAX;
+        hd_live.x1 = hd_live.y1 = INT_MIN;
+        for (int i = 0; i < hd_over_count; i++) {
+            const struct HdOver* o = &hd_over[i];
+            if (!o->hidden && !o->shown && !o->add && o->fb == fb) {
+                hd_live.x0 = MIN(hd_live.x0, o->x0);
+                hd_live.y0 = MIN(hd_live.y0, o->y0);
+                hd_live.x1 = MAX(hd_live.x1, o->x1);
+                hd_live.y1 = MAX(hd_live.y1, o->y1);
+            }
+        }
+    }
+    if (x0 >= hd_live.x1 || hd_live.x0 >= x1 || y0 >= hd_live.y1 ||
+        hd_live.y0 >= y1) {
+        return;
+    }
     for (int i = 0; i < hd_over_count; i++) {
         // ponytail: an additive entry stays over a later opaque primitive
         // too; split it into the canvas if such a case shows up
@@ -2812,6 +2839,7 @@ void Draw_FlushBuffer(void) {
             n_vertices <= 4 && n_indices <= 6 &&
             hd_over_count < HD_OVER_MAX) {
             struct HdOver* o = &hd_over[hd_over_count++];
+            hd_live.stale = true;
             memcpy(o->v, vertex_buf, sizeof(*vertex_buf) * n_vertices);
             memcpy(o->idx, index_buf, sizeof(*index_buf) * n_indices);
             o->ni = n_indices;
@@ -2908,6 +2936,7 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
             continue;
         }
         o->shown = true;
+        hd_live.stale = true;
         if (o->hidden) {
             continue;
         }

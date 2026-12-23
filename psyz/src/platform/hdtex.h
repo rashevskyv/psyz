@@ -72,6 +72,12 @@ static bool hd_add_play;
 static u16 hd_shadow[VRAM_W * VRAM_H]; // CPU copy of VRAM, kept from boot
 static HdRect hd_rects[HD_MAX_RECTS];
 static int hd_rect_count;
+// the rects that touch each 64x256 VRAM cell, one bit per rect, per depth:
+// Hd_MatchPrim then tests only the rects of its cell, not all of them
+_Static_assert(HD_MAX_RECTS <= 64, "one bit per rect");
+static uint64_t hd_cells[3][2][16];
+#define HD_CELL_X(x) MIN((x) / 64, 15)
+#define HD_CELL_Y(y) MIN((y) / 256, 1)
 static HdFile* hd_files;
 static int hd_count, hd_cap;
 static HdDraw hd_draw;
@@ -274,6 +280,12 @@ static int Hd_AddFile(const char* label, const char* name, const u8* mem,
         }
         r.dirty = true;
         hd_rects[hd_rect_count++] = r;
+        const int d = r.bpp == 4 ? 0 : r.bpp == 8 ? 1 : 2;
+        for (int y = HD_CELL_Y(r.y); y <= HD_CELL_Y(r.y + r.h - 1); y++) {
+            for (int x = HD_CELL_X(r.x); x <= HD_CELL_X(r.x + r.w - 1); x++) {
+                hd_cells[d][y][x] |= (uint64_t)1 << ri;
+            }
+        }
     }
     hd_rects[ri].play |= hd_add_play;
     for (i = 0; i < hd_count; i++) {
@@ -1096,7 +1108,13 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
     }
     bool have_clut = false;
     u32 clut_hash = 0;
-    for (int ri = 0; ri < hd_rect_count; ri++) {
+    // a rect that holds the box holds its first halfword, so it has a bit in
+    // that cell; the bits are walked in index order
+    uint64_t left = hd_cells[depth][HD_CELL_Y(hy0)][HD_CELL_X(hx0)];
+    for (int ri = 0; left; ri++, left >>= 1) {
+        if (!(left & 1)) {
+            continue;
+        }
         HdRect* r = &hd_rects[ri];
         if (r->bpp != bpp || hx0 < r->x || hx1 >= r->x + r->w || hy0 < r->y ||
             hy1 >= r->y + r->h || r->poisoned ||
