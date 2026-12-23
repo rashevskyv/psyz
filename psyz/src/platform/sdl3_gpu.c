@@ -2031,6 +2031,8 @@ void Draw_ResetBuffer(void) {
     batch_has_texture = false;
 }
 
+void Draw_Submit(void) {}
+
 void Draw_FlushBuffer(void) {
     if (n_vertices == 0) {
         return;

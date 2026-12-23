@@ -2854,6 +2854,8 @@ void Draw_ResetBuffer(void) {
     }
 }
 
+void Draw_Submit(void) {}
+
 void Draw_FlushBuffer(void) {
     // geometry commands are emitted to the engine immediately
 }

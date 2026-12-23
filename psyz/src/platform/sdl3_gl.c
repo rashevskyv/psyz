@@ -2002,6 +2002,8 @@ static void Stream_Upload(
     if (stream_nv + nv > STREAM_VERTICES || stream_ni + ni > STREAM_INDICES) {
         Stream_Orphan();
     }
+    // merge with the fps60 measurement: its buffer upload timer goes around
+    // the copy and the two glBufferSubData below
     for (int k = 0; k < ni; k++) {
         rebased[k] = (unsigned short)(i[k] + stream_nv);
     }
@@ -2821,6 +2823,16 @@ static void Late_Capture(void) {
     pg->nv += b.nv;
     pg->ni += b.ni;
     pg->b[pg->nb++] = b;
+}
+
+void Draw_Submit(void) {
+#ifndef __EMSCRIPTEN__ // the browser submits at the end of the frame callback
+    if (sdl3_window) {
+        // merge with the fps60 measurement: call Gpu_Pass(-1) right here,
+        // else the GAME pass query counts the vsync wait as GPU time
+        glFlush();
+    }
+#endif
 }
 
 void Draw_FlushBuffer(void) {
