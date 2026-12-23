@@ -83,7 +83,9 @@ static void Hd_OverDropShown(int fb) {
 // (VSync(2) presents twice) and goes at the next write into that area.
 #define LATE_PAGES 2
 #define LATE_BATCHES 64
-#define LATE_VERTICES (4 * 16384)
+// one upload of a page must fit the u16 indices of the stream buffer, and
+// index 0xFFFF restarts a primitive in WebGL2
+#define LATE_VERTICES (4 * 16384 - 1)
 #define LATE_INDICES (6 * 16384)
 static struct LatePage {
     SDL_Rect area; // the VRAM draw area of the pass
@@ -98,7 +100,7 @@ static struct LatePage {
         int v0, nv, i0, ni;
     } b[LATE_BATCHES];
     Vertex v[LATE_VERTICES];
-    unsigned short i[LATE_INDICES]; // batch-local
+    unsigned short i[LATE_INDICES]; // page-local: into v
 } late_pages[LATE_PAGES];
 static struct LatePage* late_cur;
 static struct LatePage* late_screen; // the most recently submitted overlay
@@ -1936,19 +1938,54 @@ int Draw_ExequeSync() {
 
 static unsigned int VAO = -1, VBO = -1, EBO = -1;
 
+// One ring for all vertex and index data: each upload goes behind the last
+// one, so it never writes bytes that a pending draw reads (the driver would
+// copy or wait). Full: orphan the storage and start at 0 again. GLES 3.0 has
+// no base vertex: the offset is added to a copy of the indices, which keeps
+// the vertex attribute pointers as Draw_InitBuffer set them
+#define STREAM_VERTICES LATE_VERTICES
+#define STREAM_INDICES LATE_INDICES
+static int stream_nv, stream_ni;
+static int stream_first; // the first index of the last upload, DrawIndices
+
+static void Stream_Orphan(void) {
+    glBufferData(GL_ARRAY_BUFFER, sizeof(Vertex) * STREAM_VERTICES, NULL,
+                 GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 sizeof(unsigned short) * STREAM_INDICES, NULL, GL_STREAM_DRAW);
+    stream_nv = stream_ni = 0;
+}
+
+// VAO, VBO and EBO must be bound; i holds indices into v
+static void Stream_Upload(
+    const Vertex* v, int nv, const unsigned short* i, int ni) {
+    static unsigned short rebased[STREAM_INDICES];
+    if (stream_nv + nv > STREAM_VERTICES || stream_ni + ni > STREAM_INDICES) {
+        Stream_Orphan();
+    }
+    for (int k = 0; k < ni; k++) {
+        rebased[k] = (unsigned short)(i[k] + stream_nv);
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)sizeof(Vertex) * stream_nv,
+                    (GLsizeiptr)sizeof(Vertex) * nv, v);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
+                    (GLintptr)sizeof(*rebased) * stream_ni,
+                    (GLsizeiptr)sizeof(*rebased) * ni, rebased);
+    stream_first = stream_ni;
+    stream_nv += nv;
+    stream_ni += ni;
+}
+
 static void Draw_InitBuffer() {
     glGenVertexArrays(1, &VAO);
     glBindVertexArray(VAO);
 
     glGenBuffers(1, &VBO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    glBufferData(
-        GL_ARRAY_BUFFER, sizeof(vertex_buf), vertex_buf, GL_DYNAMIC_DRAW);
 
     glGenBuffers(1, &EBO);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-    glBufferData(
-        GL_ELEMENT_ARRAY_BUFFER, sizeof(index_buf), index_buf, GL_DYNAMIC_DRAW);
+    Stream_Orphan();
 
     glVertexAttribPointer(
         0, 2, GL_SHORT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, x));
@@ -2660,7 +2697,8 @@ static void SetBlendMode(BlendMode mode) {
 
 static void DrawIndices(int start, int end) {
     glDrawElements(GL_TRIANGLES, end - start, GL_UNSIGNED_SHORT,
-                   (const GLvoid*)((uintptr_t)start * sizeof(unsigned short)));
+                   (const GLvoid*)((uintptr_t)(stream_first + start) *
+                                   sizeof(unsigned short)));
 }
 
 // the triangles in blend runs: a subtract run needs its own equation
@@ -2739,7 +2777,9 @@ static void Late_Capture(void) {
         return;
     }
     memcpy(&pg->v[b.v0], vertex_buf, sizeof(*vertex_buf) * b.nv);
-    memcpy(&pg->i[b.i0], index_buf, sizeof(*index_buf) * b.ni);
+    for (int k = 0; k < b.ni; k++) {
+        pg->i[b.i0 + k] = (unsigned short)(index_buf[k] + b.v0);
+    }
     pg->nv += b.nv;
     pg->ni += b.ni;
     pg->b[pg->nb++] = b;
@@ -2798,14 +2838,8 @@ void Draw_FlushBuffer(void) {
     glUseProgram(shader_program);
     glBindVertexArray(VAO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    glBufferSubData(
-        GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(Vertex) * (size_t)n_vertices),
-        vertex_buf);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-    glBufferSubData(
-        GL_ELEMENT_ARRAY_BUFFER, 0,
-        (GLsizeiptr)(sizeof(*index_buf) * (size_t)n_indices), index_buf);
-    glBindVertexArray(VAO);
+    Stream_Upload(vertex_buf, n_vertices, index_buf, n_indices);
     {
         // The grid squeezes x around the draw offset: offset + x * scale.
         // The shader does the squeeze and the viewport keeps the whole
@@ -2930,6 +2964,10 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
     glUniform2f(uniform_sub_grid, 1.0f, 1.0f); // window pixels: no PS1 grid
     glUniform1i(uniform_hd_on, 1);
     SetBlendMode(BLEND_ADD);
+    // one upload for all the entries, then only draws
+    static Vertex v[HD_OVER_MAX * 4];
+    static unsigned short idx[HD_OVER_MAX * 6];
+    int nv = 0, ni = 0;
     for (int i = 0; i < hd_over_count; i++) {
         struct HdOver* o = &hd_over[i];
         if (o->fb != fb) {
@@ -2940,8 +2978,21 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
         if (o->hidden) {
             continue;
         }
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(o->v), o->v);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(o->idx), o->idx);
+        memcpy(&v[nv], o->v, sizeof(o->v));
+        for (int k = 0; k < o->ni; k++) {
+            idx[ni + k] = (unsigned short)(o->idx[k] + nv);
+        }
+        nv += 4;
+        ni += o->ni;
+    }
+    if (ni) {
+        Stream_Upload(v, nv, idx, ni);
+    }
+    for (int i = 0, first = 0; i < hd_over_count; i++) {
+        struct HdOver* o = &hd_over[i];
+        if (o->fb != fb || o->hidden) {
+            continue;
+        }
         glUniform2f(uniform_draw_offset, o->offset[0], o->offset[1]);
         glUniform2f(uniform_half_pixel, o->half[0], o->half[1]);
         glUniform2f(uniform_target_size, o->target[0], o->target[1]);
@@ -2951,7 +3002,8 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
         glUniform4fv(uniform_hd_map, 1, o->hd.map);
         glUniform4fv(uniform_hd_clamp, 1, o->hd.clamp);
         glUniform1f(uniform_hd_bias, 0.0f);
-        DrawIndices(0, o->ni);
+        DrawIndices(first, first + o->ni);
+        first += o->ni;
     }
     glUniform1f(uniform_flip_y, 1.0f);
     glUniform1i(uniform_hd_on, 0);
@@ -2986,6 +3038,7 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                    : fb < 0 && !SDL_HasRectIntersection(&pg->area, &src)) {
             continue;
         }
+        bool uploaded = false; // the whole page, at its first drawn batch
         for (int j = 0; j < pg->nb; j++) {
             const struct LateBatch* b = &pg->b[j];
             if ((b->scale > 0) != screen || (!screen && b->fb != fb)) {
@@ -3022,14 +3075,14 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                 glUniform2f(uniform_target_size, (float)src.w / b->grid,
                             (float)src.h);
             }
-            glBufferSubData(GL_ARRAY_BUFFER, 0,
-                            (GLsizeiptr)(sizeof(Vertex) * (size_t)b->nv),
-                            &pg->v[b->v0]);
-            glBufferSubData(
-                GL_ELEMENT_ARRAY_BUFFER, 0,
-                (GLsizeiptr)(sizeof(unsigned short) * (size_t)b->ni),
-                &pg->i[b->i0]);
-            DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni);
+            if (!uploaded) {
+                Stream_Upload(pg->v, pg->nv, pg->i, pg->ni);
+                uploaded = true;
+            }
+            const int first = stream_first;
+            stream_first += b->i0;
+            DrawRuns(pg->v, &pg->i[b->i0], b->ni);
+            stream_first = first;
         }
     }
     glViewport(vp.x, vp.y, vp.w, vp.h);
