@@ -507,11 +507,11 @@ typedef struct {
 } FxImage;
 // fx_src: the game picture at 1x; fx_mid: the picture of the pre pass
 static FxImage fx_src, fx_mid, fx_warp;
-static GLuint fx_vao, fx_lanczos, fx_beam;
+static GLuint fx_vao, fx_beam;
 static float fx_beam_f; // the filter step in fx_beam, 0: none yet
 static int fx_curve; // of the picture in fx_warp, -1: none yet
 // texture units nothing else binds
-enum { FX_UNIT_WARP = 5, FX_UNIT_BEAM, FX_UNIT_LANCZOS };
+enum { FX_UNIT_WARP = 5, FX_UNIT_BEAM };
 
 // the RetroArch preset (PSYZ_SHADER_PRESET): what is asked for, and whether
 // Glslp_Load has run for it (also a failed one: no retry every frame)
@@ -648,7 +648,6 @@ static bool Fx_Build(int i) {
     fx[i].out_size = glGetUniformLocation(program, "u_out_size");
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "u_warp"), FX_UNIT_WARP);
-    glUniform1i(glGetUniformLocation(program, "u_lanczos"), FX_UNIT_LANCZOS);
     glUniform1i(glGetUniformLocation(program, "u_beam"), FX_UNIT_BEAM);
     if (passes) {
         fx[i].pre = Fx_Link(fx_vert, screen_shaders[i].pre, name);
@@ -656,22 +655,12 @@ static bool Fx_Build(int i) {
             return false;
         }
         fx[i].pre_src_size = glGetUniformLocation(fx[i].pre, "u_src_size");
-        glUseProgram(fx[i].pre);
-        glUniform1i(
-            glGetUniformLocation(fx[i].pre, "u_lanczos"), FX_UNIT_LANCZOS);
     }
     if (passes && screen_shaders[i].warp) {
         fx[i].warp = Fx_Link(fx_geom_vert, screen_shaders[i].warp, name);
         if (!fx[i].warp) {
             return false;
         }
-    }
-    if (passes && !fx_lanczos) {
-        float table[FX_LANCZOS_N * 4];
-        fx_lanczos_table(table);
-        fx_lanczos = Fx_Texture(GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, FX_LANCZOS_N, 1, 0, GL_RGBA,
-                     GL_FLOAT, table);
     }
     return true;
 }
@@ -719,8 +708,7 @@ static bool Fx_Ready(int i, int gw, int gh, SDL_Rect d) {
         return true;
     }
     const bool warp = screen_shaders[i].warp;
-    if (!Fx_Image(
-            &fx_mid, warp ? GL_RGBA32F : GL_RGBA16F, warp ? gw : d.w, gh)) {
+    if (!Fx_Image(&fx_mid, GL_RGBA16F, warp ? gw : d.w, gh)) {
         return false;
     }
     if (!warp) {
@@ -811,10 +799,6 @@ static bool Fx_Present(
                          GL_RED, GL_FLOAT, table);
         }
     }
-    if (passes) {
-        glActiveTexture(GL_TEXTURE0 + FX_UNIT_LANCZOS);
-        glBindTexture(GL_TEXTURE_2D, fx_lanczos);
-    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, fx_src.tex);
     if (fx_src.filter != screen_shaders[i].filter) {
@@ -858,10 +842,9 @@ static void Fx_Reset(void) {
         glDeleteTextures(1, &images[i]->tex);
         memset(images[i], 0, sizeof(*images[i]));
     }
-    glDeleteTextures(1, &fx_lanczos);
     glDeleteTextures(1, &fx_beam);
     glDeleteVertexArrays(1, &fx_vao);
-    fx_lanczos = fx_beam = fx_vao = 0;
+    fx_beam = fx_vao = 0;
 }
 
 static PsyzOverlayInitCB_SDL3GL overlay_init_cb;

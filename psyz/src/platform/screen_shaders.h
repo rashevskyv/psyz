@@ -11,7 +11,23 @@
 
 #define FX_STR_(x) #x
 #define FX_STR(x) FX_STR_(x)
-#define FX_LANCZOS_N 1024 // entries of fx_lanczos_table
+
+// The Lanczos2 weights of 4 texels, for x in 0..1. The sines of the 4 kernels
+// share a factor that the normalisation removes, and each kernel is multiplied
+// by (x (1+x) (1-x) (2-x))^2: one sin, one cos and one division in all. No
+// table: an RGBA32F fetch is a quarter rate one on the Switch 1, and an RGBA16F
+// table was further from the old picture.
+#define FX_LANCZOS                                                             \
+    "vec4 lanczos(float x) {\n"                                                \
+    "    x = clamp(x, 1e-5, 1.0 - 1e-5);\n"                                    \
+    "    float a = 1.570796326794 * x;\n"                                      \
+    "    float s = sin(a);\n"                                                  \
+    "    float c = cos(a);\n"                                                  \
+    "    vec4 t = vec4(1.0 + x, x, 1.0 - x, 2.0 - x);\n"                       \
+    "    vec4 p = t.yxxx * t.zzyy * t.wwwz;\n"                                 \
+    "    vec4 w = vec4(-c, s, c, -s) * p * p;\n"                               \
+    "    return w / dot(w, vec4(1.0));\n"                                      \
+    "}\n"
 
 // uv: 0..1 over the picture, v = 0 is its TOP row; u_src: the game picture at
 // 1x; u_src_size: its size in game pixels; u_out_size: its size on the screen
@@ -133,8 +149,8 @@ static const char fx_zfast[] = {
 // Changed: ported to this head; the parameter defaults are constants, Lanczos
 // only, no scan line cut-off by height (400, the picture is 240 high).
 // Changed for speed, same picture: the horizontal filter is a pass of its own
-// (fx_easymode_h, out_w x src_h) with the Lanczos weights from a table; the
-// dilation and the input gamma of these defaults are c * c.
+// (fx_easymode_h, out_w x src_h) and its Lanczos weights have no divisions per
+// kernel; the dilation and the input gamma of these defaults are c * c.
 // half-circle s-curve on the distance: sharper interpolation
 #define FX_EASYMODE_CURVE                                                      \
     "float curve_distance(float x, float sharp) {\n"                           \
@@ -233,18 +249,15 @@ static const char fx_easymode_plain[] = {
 
 static const char fx_easymode_h[] = {
     FX_HEAD
-    "uniform sampler2D u_lanczos;\n"
+    FX_LANCZOS
     "#define SHARPNESS_H 0.5\n"
     FX_EASYMODE_CURVE
     "void main() {\n"
     "    float pix_x = uv.x * u_src_size.x - 0.5;\n"
     "    vec2 co = vec2((floor(pix_x) + 0.5) / u_src_size.x,\n"
     "                   gl_FragCoord.y / u_src_size.y);\n"
-    "    float at = curve_distance(fract(pix_x), SHARPNESS_H * SHARPNESS_H) *\n"
-    "               float(" FX_STR(FX_LANCZOS_N) " - 1);\n"
-    "    ivec2 i = ivec2(min(int(at), " FX_STR(FX_LANCZOS_N) " - 2), 0);\n"
-    "    vec4 coeffs = mix(texelFetch(u_lanczos, i, 0),\n"
-    "        texelFetch(u_lanczos, i + ivec2(1, 0), 0), at - float(i.x));\n"
+    "    vec4 coeffs = lanczos(\n"
+    "        curve_distance(fract(pix_x), SHARPNESS_H * SHARPNESS_H));\n"
     "    mat4x3 m = mat4x3(\n"
     "        textureOffset(u_src, co, ivec2(-1, 0)).rgb,\n"
     "        texture(u_src, co).rgb,\n"
@@ -333,26 +346,9 @@ static const char fx_easymode[] = {
 // R is 2 / u_curve; u_curve 0 takes the flat (CURVATURE off) path.
 // Changed for speed, same picture: the input gamma is a pass over the source
 // (fx_geom_lin), the curvature is a pass done once per output size and curve
-// (fx_geom_warp), the Lanczos weights and the beam profile (the sum of its 3
-// samples) are tables.
-// the Lanczos2 weights of 4 texels at FX_LANCZOS_N positions 0..1
-static void fx_lanczos_table(float* t) {
-    for (int i = 0; i < FX_LANCZOS_N; i++, t += 4) {
-        const float x = (float)i / (FX_LANCZOS_N - 1);
-        const float at[4] = {1.0f + x, x, 1.0f - x, 2.0f - x};
-        float sum = 0.0f;
-        for (int k = 0; k < 4; k++) {
-            float c = 3.141592653589f * at[k];
-            c = c > 1e-5f ? c : -c > 1e-5f ? -c : 1e-5f;
-            t[k] = 2.0f * SDL_sinf(c) * SDL_sinf(c / 2.0f) / (c * c);
-            sum += t[k];
-        }
-        for (int k = 0; k < 4; k++) {
-            t[k] /= sum;
-        }
-    }
-}
-
+// (fx_geom_warp), the Lanczos weights have no divisions per kernel (lanczos())
+// and the beam profile (the sum of its 3 samples) is a table. No texture is
+// 128 bits wide: RGBA16F source, RG32F curvature, R16F beam.
 #define FX_GEOM_COMMON                                                         \
     "uniform float u_curve;\n"                                                 \
     "#define d 1.6\n"                                                          \
@@ -543,8 +539,8 @@ static const char fx_geom_warp[] = {
 // u_src: the picture of fx_geom_lin; u_warp: the one of fx_geom_warp
 static const char fx_geom[] = {
     FX_HEAD
+    FX_LANCZOS
     "uniform sampler2D u_warp;\n"
-    "uniform sampler2D u_lanczos;\n"
     "#define aspect vec2(1.0, u_out_size.y / u_out_size.x)\n"
     "#define monitorgamma 2.2\n"
     "#define cornersize 0.03\n"
@@ -576,10 +572,7 @@ static const char fx_geom[] = {
     // snap to the centre of the underlying texel
     "    xy = (floor(ratio_scale) + vec2(0.5)) / u_src_size;\n"
     // Lanczos2 kernel over the texels of a scanline
-    "    float at = uv_ratio.x * float(" FX_STR(FX_LANCZOS_N) " - 1);\n"
-    "    ivec2 i = ivec2(min(int(at), " FX_STR(FX_LANCZOS_N) " - 2), 0);\n"
-    "    vec4 coeffs = mix(texelFetch(u_lanczos, i, 0),\n"
-    "        texelFetch(u_lanczos, i + ivec2(1, 0), 0), at - float(i.x));\n"
+    "    vec4 coeffs = lanczos(uv_ratio.x);\n"
     "    vec3 col = clamp(mat4x3(\n"
     "        textureOffset(u_src, xy, ivec2(-1, 0)).rgb,\n"
     "        texture(u_src, xy).rgb,\n"
@@ -610,8 +603,8 @@ static const struct {
     const char* vert;
     const char* frag;
     GLenum filter; // of the source texture
-    // a pass before frag, which then reads its picture: RGBA32F of the size of
-    // the source when warp is set, else RGBA16F of out_w x src_h
+    // an RGBA16F pass before frag, which then reads its picture: of the size
+    // of the source when warp is set, else of out_w x src_h
     const char* pre;
     const char* warp; // an RG32F picture of the output size, after geom_vert
     // used when the passes cannot run
