@@ -54,6 +54,7 @@ typedef struct {
     const u8* mem; // the file bytes when linked in (Psyz_HdTexAddMem)
     size_t msize;
     GLuint tex;
+    GLint wrap; // the wrap mode tex has now
     int tw, th;
     size_t bytes;
     unsigned last_use, retry; // retry: no load before this frame
@@ -65,6 +66,7 @@ typedef struct {
     GLuint tex;
     float map[4];   // rect origin and size in texels, relative to the page
     float clamp[4]; // primitive UV box in PNG coordinates; x < 0: repeat
+    int file;       // of tex in hd_files, which may move
     bool over;      // mode 2: drawn again over the canvas at present
 } HdDraw;
 static bool hd_add_play;
@@ -671,6 +673,7 @@ static bool Hd_Load(HdFile* f, bool async) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    f->wrap = GL_CLAMP_TO_EDGE;
     if (c->fmt) {
         // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, _DXT5_EXT: the stored mips
         const GLenum gf = c->fmt == 1 ? 0x83F1 : 0x83F3;
@@ -1164,6 +1167,7 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             c[1] = c[3] = (c[1] + c[3]) / 2;
         }
         hd_draw.tex = f->tex;
+        hd_draw.file = (int)(f - hd_files);
         hd_draw.map[0] = ox;
         hd_draw.map[1] = oy;
         hd_draw.map[2] = sw;
