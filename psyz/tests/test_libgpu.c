@@ -726,6 +726,56 @@ ZTEST(gpu, disp_mask_preserves_vram) {
     zexpect_u8array_eq(pattern, readback, sizeof(pattern));
 }
 
+static void DrawNow(void* prim) {
+    ClearOTag(cdb->ot, OTSIZE);
+    AddPrim(cdb->ot, prim);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+}
+
+// PS1: an untextured primitive clears the mask bit, so a B-F tile turns black
+// into 0x0000 and a later textured draw skips it (the Cthulhu death of SOTN)
+ZTEST(gpu, untextured_subtract_clears_mask_bit) {
+    u_short line[64];
+    RECT src = {512, 256, 64, 1};
+    DRAWENV scene;
+    DR_MODE mode;
+    TILE tile;
+    SPRT sprt;
+
+    for (int i = 0; i < 64; i++) {
+        line[i] = i < 32 ? 0x8000 : 0x001F; // black with mask bit, then red
+    }
+    LoadImage(&src, (u_long*)line);
+    DrawSync(0);
+    SetDefDrawEnv(&scene, 512, 256, 64, 1);
+    scene.dtd = 0;
+    PutDrawEnv(&scene);
+    SetDrawMode(&mode, 0, 0, getTPage(2, 2, 512, 256), NULL);
+    DrawNow(&mode);
+    SetTile(&tile);
+    SetSemiTrans(&tile, 1);
+    setRGB0(&tile, 0, 0, 0);
+    setXY0(&tile, 0, 0);
+    setWH(&tile, 16, 1);
+    DrawNow(&tile);
+    StoreImage(&src, (u_long*)line);
+    DrawSync(0);
+    zexpect_s32_eq(0x0000, line[8]);
+    zexpect_s32_eq(0x8000, line[24]);
+
+    SetSprt(&sprt);
+    setShadeTex(&sprt, 1);
+    setXY0(&sprt, 32, 0);
+    setWH(&sprt, 32, 1);
+    setUV0(&sprt, 0, 0);
+    DrawNow(&sprt);
+    StoreImage(&src, (u_long*)line);
+    DrawSync(0);
+    zexpect_s32_eq(0x001F, line[40]);
+    zexpect_s32_eq(0x8000, line[56]);
+}
+
 ZTEST(gpu, blit) {
     TIM_IMAGE tim;
     RECT rect = {16, 16, 64, 64};

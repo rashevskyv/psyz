@@ -2733,8 +2733,10 @@ static void DrawIndices(int start, int end) {
                    (const GLvoid*)((uintptr_t)start * sizeof(unsigned short)));
 }
 
-// the triangles in blend runs: a subtract run needs its own equation
-static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
+// the triangles in blend runs: a subtract run needs its own equation.
+// offscreen: the target is VRAM, not a canvas, and can be a texture later
+static void DrawRuns(
+    const Vertex* vb, const unsigned short* ib, int n, bool offscreen) {
     int prim_size = 3;
     int start = 0;
     while (start < n) {
@@ -2751,9 +2753,20 @@ static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
         }
         while (need_subtract && start < end) {
             int group_end = SubtractGroupEndIn(vb, ib, start, end);
+            bool untextured = is_untextured(&vb[ib[start]]);
             SetBlendMode(BLEND_SUB);
+            if (untextured && offscreen) {
+                // PS1: it clears the mask bit (alpha), so black turns
+                // transparent
+                glBlendFuncSeparate(
+                    GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ZERO);
+            }
             DrawIndices(start, group_end);
-            if (!is_untextured(&vb[ib[start]])) {
+            if (untextured && offscreen) {
+                glBlendFuncSeparate(
+                    GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            }
+            if (!untextured) {
                 SetBlendMode(BLEND_SUB_OPAQUE);
                 DrawIndices(start, group_end);
             }
@@ -2960,7 +2973,7 @@ void Draw_FlushBuffer(void) {
         // a screen shader draws HD art at 1x: half a mip level keeps thin lines
         glUniform1f(uniform_hd_bias, Fx_Active() ? -0.5f : 0.0f);
     }
-    DrawRuns(vertex_buf, index_buf, n_indices);
+    DrawRuns(vertex_buf, index_buf, n_indices, fb_index < 0);
     if (fb_index >= 0) {
         InvalidateCanvas(
             &layout, fb_index, keep ? GetFbRect(fb_index) : scissor_rect);
@@ -3097,7 +3110,7 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
                 GL_ELEMENT_ARRAY_BUFFER, 0,
                 (GLsizeiptr)(sizeof(unsigned short) * (size_t)b->ni),
                 &pg->i[b->i0]);
-            DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni);
+            DrawRuns(&pg->v[b->v0], &pg->i[b->i0], b->ni, false);
         }
     }
     glViewport(vp.x, vp.y, vp.w, vp.h);
