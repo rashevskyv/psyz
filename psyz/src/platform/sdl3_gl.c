@@ -3074,6 +3074,8 @@ int Psyz_VideoSetPicture(int slot, const void* rgba, int w, int h) {
     glBindTexture(GL_TEXTURE_2D, picture_tex[slot]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, rgba);
@@ -3108,6 +3110,7 @@ int Psyz_VideoDrawPicture(int slot, const short rect[4], const float map[4]) {
     keep_batch = false;
     Draw_EnqueueBuffer(4, 6);
     const HdDraw draw = {.tex = picture_tex[slot],
+                         .file = -1,
                          .map = {map[0], map[1], map[2], map[3]},
                          .clamp = {0, 0, 1, 1}};
     hd_cur = &draw;
@@ -3139,7 +3142,8 @@ int Psyz_VideoCanvasPass(
     if (clip.w <= 0 || clip.h <= 0) {
         return 0;
     }
-    // an empty flush drops neither
+    // an empty flush does none of these
+    Cells_Set(scissor_rect);
     Late_DropShown(scissor_rect);
     Hd_OverDropShown(fb);
 
@@ -4123,7 +4127,7 @@ void Draw_FlushBuffer(void) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, hd_cur->tex);
         const GLint wrap = hd_cur->clamp[0] < 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-        if (hd_files[hd_cur->file].wrap != wrap) {
+        if (hd_cur->file >= 0 && hd_files[hd_cur->file].wrap != wrap) {
             hd_files[hd_cur->file].wrap = wrap;
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
