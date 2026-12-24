@@ -229,7 +229,13 @@ static const char fragment_shader_body[] = {
     "out vec4 FragColor;\n"
     "flat in uint clut;\n"
     "flat in uint tpage;\n"
+    "#ifdef FLAT\n" // flat_shader: the compiler leaves out the texel path
+    "const uint textureMode = 0u;\n"
+    "const int hdOn = 0;\n"
+    "#else\n"
     "flat in uint textureMode;\n"
+    "uniform int hdOn;\n" // 1: HD primitive, 2: 16-bit texels from texHd
+    "#endif\n"
     "flat in uint subPixelMask;\n"
     "flat in uint texelShift;\n"
     "flat in uint indexShift;\n"
@@ -241,7 +247,6 @@ static const char fragment_shader_body[] = {
     "uniform vec2 subGrid;\n" // target pixels per PS1 pixel, 1 = no snap
     "in vec2 hdUV;\n"
     "uniform sampler2D texHd;\n" // the PNG of an HD primitive, unit 1
-    "uniform int hdOn;\n" // 1: HD primitive, 2: 16-bit texels from texHd
     "uniform vec4 hdMap;\n"   // HD rect origin and size, in page texels
     "uniform vec4 hdClamp;\n" // primitive UV box, in PNG coordinates
     "uniform float hdBias;\n" // mip bias, below 0 is sharper
@@ -273,6 +278,14 @@ static const char fragment_shader_body[] = {
     "    vec3 c8 = c * 255.0 + off;\n"
     "    vec3 c5 = clamp(floor(c8 / 8.0), 0.0, 31.0);\n"
     "    return c5 / 31.0;\n"
+    "}\n"
+    // pre-multiplied alpha output for GL_ONE, GL_ONE_MINUS_SRC_ALPHA blending
+    "vec4 blend(vec3 c, bool semi) {\n"
+    "    uint abr = (tpage & 0x60u) >> 5u;\n"
+    "    return !semi       ? vec4(c, 1.0)\n"        // full opacity
+    "           : abr == 0u ? vec4(c * 0.5, 0.5)\n"  // 50% blend
+    "           : abr == 3u ? vec4(c * 0.25, 0.0)\n" // B + F/4
+    "                       : vec4(c, 0.0);\n"       // B + F, B - F
     "}\n"
     "\n"
     "void main() {\n"
@@ -309,6 +322,15 @@ static const char fragment_shader_body[] = {
     "        FragColor = vec4(hdRgb, hd.a);\n"
     "        return;\n"
     "    }\n"
+    // untextured: PS1 uses color directly, truncated to 15-bit
+    "    if (textureMode == 0u) {\n"
+    "        vec3 col8 = floor(vertexColor.rgb * 255.0 + 0.5);\n"
+    "        FragColor = blend(applyDither(dither != 0u\n"
+    "                                          ? col8 / 255.0\n"
+    "                                          : floor(col8 / 8.0) / 31.0),\n"
+    "                          vertexColor.a < 0.75);\n"
+    "        return;\n"
+    "    }\n"
     "    vec2 mx = max(-ddx, 0.0), my = max(-ddy, 0.0);\n"
     "    vec2 sx = step(abs(ddy), abs(ddx) / 256.0) *\n"
     "              max(min((subGrid.x - 1.0) * mx, 1.0 - mx), 0.0);\n"
@@ -317,9 +339,7 @@ static const char fragment_shader_body[] = {
     "    bool polygon = (tpage & 0x2000u) != 0u;\n"
     "    psxUV = rawUV + (polygon ? sx + sy : vec2(0.0));\n"
     "    vec4 texColor;\n"
-    "    if (textureMode == 0u) {\n" // untextured
-    "        texColor = vec4(1, 1, 1, 2);\n"
-    "    } else if (textureMode == 1u) {\n" // 16-bit bitmap
+    "    if (textureMode == 1u) {\n" // 16-bit bitmap
     "        texColor =\n"
     "            hdOn == 2 ? textureLod(texHd, (vec2(pageBase) + hdUV -\n"
     "                                          hdMap.xy) / hdMap.zw, 0.0)\n"
@@ -362,36 +382,13 @@ static const char fragment_shader_body[] = {
     // when a color has the 0x8000 bit left then it has the semitrans flag on
     "    bool colorSemiTrans = texColor.a > 0.0;"
     // PS1-accurate texture-color modulation: (tex5 * col8) >> 7
-    "    vec3 modColor;\n"
-    "    if (textureMode == 0u) {\n"
-    // untextured: PS1 uses color directly, truncated to 15-bit
-    "        vec3 col8 = floor(vertexColor.rgb * 255.0 + 0.5);\n"
-    "        modColor = dither != 0u ? col8 / 255.0\n"
-    "                                : floor(col8 / 8.0) / 31.0;\n"
-    "    } else {\n"
-    "        vec3 tex5 = floor(texColor.rgb * 31.0 + 0.5);\n"
-    "        vec3 col8 = min(floor(vertexColor.rgb * 127.5 + 0.5), "
-    "vec3(255.0));\n"
-    "        vec3 prod8 = min(tex5 * col8 / 16.0, vec3(255.0));\n"
-    "        modColor = dither != 0u ? prod8 / 255.0\n"
-    "                                : floor(prod8 / 8.0) / 31.0;\n"
-    "    }\n"
-    "    modColor = applyDither(modColor);\n"
-    // pre-multiplied alpha output for GL_ONE, GL_ONE_MINUS_SRC_ALPHA blending
-    "    if (colorSemiTrans && isSemiTrans) {\n"
-    "        uint abr = (tpage & 0x60u) >> 5u;\n"
-    "        if (abr == 0u) {\n"
-    "            FragColor = vec4(modColor * 0.5, 0.5);\n" // 50% blend
-    "        } else if (abr == 1u) {\n"
-    "            FragColor = vec4(modColor, 0.0);\n" // additive
-    "        } else if (abr == 2u) {\n"
-    "            FragColor = vec4(modColor, 0.0);\n"        // subtractive
-    "        } else {\n"                                    // abr == 3u
-    "            FragColor = vec4(modColor * 0.25, 0.0);\n" // B + F/4
-    "        }\n"
-    "    } else {\n"
-    "        FragColor = vec4(modColor, 1.0);\n" // full opacity
-    "    }\n"
+    "    vec3 tex5 = floor(texColor.rgb * 31.0 + 0.5);\n"
+    "    vec3 col8 = min(floor(vertexColor.rgb * 127.5 + 0.5), vec3(255.0));\n"
+    "    vec3 prod8 = min(tex5 * col8 / 16.0, vec3(255.0));\n"
+    "    vec3 modColor = dither != 0u ? prod8 / 255.0\n"
+    "                                 : floor(prod8 / 8.0) / 31.0;\n"
+    "    FragColor = blend(applyDither(modColor), colorSemiTrans && "
+    "isSemiTrans);\n"
     "}\n"};
 
 typedef struct {
@@ -409,6 +406,12 @@ static SDL_GLContext glContext = NULL;
 static int glVer_major = 0;
 static int glVer_minor = 0;
 static GLuint shader_program = 0;
+// shader_program with FLAT, for the untextured subtract tiles: the fade over a
+// menu of 1536x720 took 5 ms in the whole shader (Switch 1)
+static struct {
+    GLuint program;
+    GLint offset, half, target, flip;
+} flat_shader;
 static GLint uniform_resolution = 0;
 static GLint uniform_tex_vram = 0;
 static GLint uniform_draw_offset = 0;
@@ -541,11 +544,12 @@ static bool CreateScaledVramFbo(int n);
 
 static bool HasSeparateDrawTarget(void) { return scaled_vram_fbo != 0; }
 
-static GLuint Init_CompileShader(const char* source, GLenum kind) {
-    const char* sources[2] = {
-        use_gles ? shader_prologue_es : shader_prologue_core, source};
+static GLuint Init_CompileShaderDef(
+    const char* define, const char* source, GLenum kind) {
+    const char* sources[3] = {
+        use_gles ? shader_prologue_es : shader_prologue_core, define, source};
     GLuint shader = glCreateShader(kind);
-    glShaderSource(shader, 2, sources, NULL);
+    glShaderSource(shader, 3, sources, NULL);
     glCompileShader(shader);
 
     int success;
@@ -567,11 +571,15 @@ static GLuint Init_CompileShader(const char* source, GLenum kind) {
     return shader;
 }
 
-static GLuint Init_SetupShader() {
+static GLuint Init_CompileShader(const char* source, GLenum kind) {
+    return Init_CompileShaderDef("", source, kind);
+}
+
+static GLuint Init_SetupShader(const char* define) {
     GLuint vertShader =
         Init_CompileShader(vertex_shader_body, GL_VERTEX_SHADER);
     GLuint fragShader =
-        Init_CompileShader(fragment_shader_body, GL_FRAGMENT_SHADER);
+        Init_CompileShaderDef(define, fragment_shader_body, GL_FRAGMENT_SHADER);
     GLuint program = glCreateProgram();
     glAttachShader(program, vertShader);
     glAttachShader(program, fragShader);
@@ -605,8 +613,12 @@ typedef struct {
 } FxImage;
 // fx_src: the game picture at 1x; fx_mid: the picture of the pre pass
 static FxImage fx_src, fx_mid, fx_warp;
-static GLuint fx_vao, fx_beam;
-static float fx_beam_f; // the filter step in fx_beam, 0: none yet
+static GLuint fx_vao;
+#define FX_BEAMS 4
+static struct {
+    GLuint tex;
+    float f; // of fx_beam_table
+} fx_beam[FX_BEAMS];
 static int fx_curve; // of the picture in fx_warp, -1: none yet
 // texture units nothing else binds
 enum { FX_UNIT_WARP = 5, FX_UNIT_BEAM };
@@ -818,6 +830,31 @@ static bool Fx_Ready(int i, int gw, int gh, SDL_Rect d) {
     return Fx_Image(&fx_warp, GL_RG32F, d.w, d.h);
 }
 
+// Binds the beam table for f. The last ones are kept: a table takes 18 ms on
+// Switch 1, and at 1080 lines the map has another scale than the play.
+static void Fx_Beam(float f) {
+    static int next;
+    int i = 0;
+    while (i < FX_BEAMS && !(fx_beam[i].tex && fx_beam[i].f == f)) {
+        i++;
+    }
+    if (i < FX_BEAMS) {
+        glBindTexture(GL_TEXTURE_2D, fx_beam[i].tex);
+        return;
+    }
+    i = next;
+    next = (next + 1) % FX_BEAMS;
+    if (!fx_beam[i].tex) {
+        fx_beam[i].tex = Fx_Texture(GL_LINEAR);
+    }
+    fx_beam[i].f = f;
+    static float table[FX_BEAM_N * FX_BEAM_N];
+    fx_beam_table(table, f);
+    glBindTexture(GL_TEXTURE_2D, fx_beam[i].tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, FX_BEAM_N, FX_BEAM_N, 0, GL_RED,
+                 GL_FLOAT, table);
+}
+
 // The present through the screen shader, in place of the blit to the window.
 // s: texels of src_fbo, row s.y is the top of the picture; gw x gh: its size
 // in game pixels; d: window coordinates, y from the bottom. Expects the
@@ -883,19 +920,7 @@ static bool Fx_Present(
         glActiveTexture(GL_TEXTURE0 + FX_UNIT_WARP);
         glBindTexture(GL_TEXTURE_2D, fx_warp.tex);
         glActiveTexture(GL_TEXTURE0 + FX_UNIT_BEAM);
-        if (!fx_beam) {
-            fx_beam = Fx_Texture(GL_LINEAR);
-            fx_beam_f = 0;
-        }
-        glBindTexture(GL_TEXTURE_2D, fx_beam);
-        const float f = (float)gh / (float)d.h;
-        if (f != fx_beam_f) {
-            fx_beam_f = f;
-            static float table[FX_BEAM_N * FX_BEAM_N];
-            fx_beam_table(table, f);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, FX_BEAM_N, FX_BEAM_N, 0,
-                         GL_RED, GL_FLOAT, table);
-        }
+        Fx_Beam((float)gh / (float)d.h);
     }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, fx_src.tex);
@@ -940,9 +965,12 @@ static void Fx_Reset(void) {
         glDeleteTextures(1, &images[i]->tex);
         memset(images[i], 0, sizeof(*images[i]));
     }
-    glDeleteTextures(1, &fx_beam);
+    for (int i = 0; i < FX_BEAMS; i++) {
+        glDeleteTextures(1, &fx_beam[i].tex);
+        fx_beam[i].tex = 0;
+    }
     glDeleteVertexArrays(1, &fx_vao);
-    fx_beam = fx_vao = 0;
+    fx_vao = 0;
 }
 
 static PsyzOverlayInitCB_SDL3GL overlay_init_cb;
@@ -1052,7 +1080,13 @@ bool InitPlatform(void) {
 
     INFOF("%s %d.%d initialized", profile_name, glVer_major, glVer_minor);
     INFOF("renderer: %s", (const char*)glGetString(GL_RENDERER));
-    shader_program = Init_SetupShader();
+    const GLuint flat = Init_SetupShader("#define FLAT\n");
+    flat_shader.program = flat;
+    flat_shader.offset = glGetUniformLocation(flat, "drawOffset");
+    flat_shader.half = glGetUniformLocation(flat, "halfPixel");
+    flat_shader.target = glGetUniformLocation(flat, "targetSize");
+    flat_shader.flip = glGetUniformLocation(flat, "flipY");
+    shader_program = Init_SetupShader("");
     if (!shader_program) {
         ERRORF("failed to compile shaders: %s", SDL_GetError());
         return false;
@@ -2472,6 +2506,7 @@ void ResetPlatform(void) {
     cur_flip = 0;
     if (shader_program) {
         glDeleteProgram(shader_program);
+        glDeleteProgram(flat_shader.program);
         shader_program = 0;
     }
     if (vram_texture) {
@@ -2917,6 +2952,12 @@ static void Fx_Warm(void) {
         Fx_Present(fbo, (SDL_Rect){0, 0, 256, 240}, 256, 240, dst);
     }
     Psyz_Shader = shader;
+#ifdef __SWITCH__
+    // the scales of 720 and 1080 lines
+    for (int k = 2; k <= 1 + FX_BEAMS; k++) {
+        Fx_Beam(1.0f / (float)k);
+    }
+#endif
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glViewport(0, 0, 1, 1);
@@ -2925,6 +2966,8 @@ static void Fx_Warm(void) {
     }
     glBindVertexArray(VAO);
     glUseProgram(shader_program);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUseProgram(flat_shader.program);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
@@ -3915,8 +3958,16 @@ static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
         while (need_subtract && start < end) {
             int group_end = SubtractGroupEndIn(vb, ib, start, end);
             SetBlendMode(BLEND_SUB);
-            DrawIndices(start, group_end);
-            if (!is_untextured(&vb[ib[start]])) {
+            if (is_untextured(&vb[ib[start]])) {
+                glUseProgram(flat_shader.program);
+                glUniform2fv(flat_shader.offset, 1, uni.offset);
+                glUniform2fv(flat_shader.half, 1, uni.half);
+                glUniform2fv(flat_shader.target, 1, uni.target);
+                glUniform1f(flat_shader.flip, uni.flip);
+                DrawIndices(start, group_end);
+                glUseProgram(shader_program);
+            } else {
+                DrawIndices(start, group_end);
                 SetBlendMode(BLEND_SUB_OPAQUE);
                 DrawIndices(start, group_end);
             }

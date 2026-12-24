@@ -59,6 +59,7 @@ typedef struct {
     size_t bytes;
     unsigned last_use, retry; // retry: no load before this frame
     SDL_AtomicInt decoding; // 1: on the thread, 2: done in decoded
+    SDL_Thread* thread;     // to join, see Hd_WaitDecoders
     HdImage* decoded;
 } HdFile;
 
@@ -561,22 +562,20 @@ static HdImage* Hd_Decode(const HdFile* f) {
     return img;
 }
 
-static SDL_AtomicInt hd_decoders; // detached decode threads still running
-
 static int SDLCALL Hd_DecodeThread(void* p) {
     HdFile* f = p;
     f->decoded = Hd_Decode(f);
     SDL_SetAtomicInt(&f->decoding, 2);
-    SDL_AddAtomicInt(&hd_decoders, -1);
     return 0;
 }
 
-// Platform shutdown: waits for the decodes in flight.
-// ponytail: a drain, not a join; the thread still runs its last return after
-// the count drops. Keep the SDL_Thread handles if that window ever matters.
+// Platform shutdown: joins each decode thread. None may be detached: libnx has
+// no detach, so its stack stays mapped, and the next program of the homebrew
+// menu gets a heap with blocked pages in it and crashes.
 static void Hd_WaitDecoders(void) {
-    while (SDL_GetAtomicInt(&hd_decoders) > 0) {
-        SDL_Delay(1);
+    for (int i = 0; i < hd_count; i++) {
+        SDL_WaitThread(hd_files[i].thread, NULL); // NULL: no thread
+        hd_files[i].thread = NULL;
     }
 }
 
@@ -613,18 +612,17 @@ static bool Hd_Load(HdFile* f, bool async) {
     Uint64 t0 = SDL_GetPerformanceCounter();
     HdImage* c;
     if (state == 2) {
+        SDL_WaitThread(f->thread, NULL); // at its last return
+        f->thread = NULL;
         c = f->decoded;
         f->decoded = NULL;
         SDL_SetAtomicInt(&f->decoding, 0);
     } else if (async) {
         SDL_SetAtomicInt(&f->decoding, 1);
-        SDL_AddAtomicInt(&hd_decoders, 1);
-        SDL_Thread* t = SDL_CreateThread(Hd_DecodeThread, "hd", f);
-        if (t) {
-            SDL_DetachThread(t);
+        f->thread = SDL_CreateThread(Hd_DecodeThread, "hd", f);
+        if (f->thread) {
             return false;
         }
-        SDL_AddAtomicInt(&hd_decoders, -1);
         SDL_SetAtomicInt(&f->decoding, 0);
         c = Hd_Decode(f);
     } else {
