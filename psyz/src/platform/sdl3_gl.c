@@ -1992,6 +1992,7 @@ int Psyz_VideoSetPicture(int slot, const void* rgba, int w, int h) {
     if ((unsigned)slot >= PICTURE_COUNT || !rgba || !sdl3_window) {
         return 0;
     }
+    Psyz_GpuExeque(); // the queued frame still draws the old picture
     Draw_FlushBuffer();
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
     }
