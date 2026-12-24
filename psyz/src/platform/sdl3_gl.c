@@ -2045,6 +2045,100 @@ int Psyz_VideoDrawPicture(int slot, const short rect[4], const float map[4]) {
     return 1;
 }
 
+// Psyz_VideoCanvasPass: a shader of the port over the canvas, which it reads
+// as a texture of its own copy. It covers the draw area, as a primitive would.
+static GLuint pass_tex, pass_fbo;
+static int pass_w, pass_h;
+
+int Psyz_VideoCanvasPass(
+    void (*draw)(const PsyzCanvasPass* pass, void* user), void* user) {
+    if (!sdl3_window || late_cur) {
+        return 0;
+    }
+    Draw_FlushBuffer();
+    const VideoLayout layout = ResolveVideoLayout();
+    if (!layout.native || GetDrawGridXScale() != 1.0f) {
+        return 0;
+    }
+    const int fb = FindFbContaining(scissor_rect.x, scissor_rect.y);
+    if (fb < 0 || !PrepareCanvas(&layout, fb)) {
+        return 0;
+    }
+    const SDL_Rect clip = MapVramToCanvas(&layout, fb, scissor_rect, 1);
+    if (clip.w <= 0 || clip.h <= 0) {
+        return 0;
+    }
+    // an empty flush drops neither
+    Late_DropShown(scissor_rect);
+    Hd_OverDropShown(fb);
+
+    const int res = (int)canvas_res;
+    const int tw = canvas_size.w * res;
+    const int th = canvas_size.h * res;
+    if (pass_w != tw || pass_h != th) {
+        if (!pass_tex) {
+            glGenTextures(1, &pass_tex);
+            glGenFramebuffers(1, &pass_fbo);
+        }
+        glBindTexture(GL_TEXTURE_2D, pass_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        glBindFramebuffer(GL_FRAMEBUFFER, pass_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, pass_tex, 0);
+        const bool ok =
+            glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        RestoreDrawTarget();
+        pass_w = ok ? tw : 0;
+        pass_h = ok ? th : 0;
+        if (!ok) {
+            return 0;
+        }
+    }
+    const SDL_Rect area = ScaleRect(clip, res);
+    Blit(canvas_fbo[fb], area, pass_fbo, area);
+
+    const FbOrigin shift = canvas_shift[fb];
+    if (hd_over_count) {
+        Vertex v[4];
+        for (int i = 0; i < 4; i++) {
+            v[i].x = (short)(clip.x + (i & 1 ? clip.w : 0) - shift.x -
+                             draw_offset.x);
+            v[i].y = (short)(clip.y + (i & 2 ? clip.h : 0) - shift.y -
+                             draw_offset.y);
+        }
+        Hd_OverHide(v, 4);
+    }
+
+    const PsyzCanvasPass pass = {
+        .scene = pass_tex,
+        .target = canvas_fbo[fb],
+        .w = canvas_size.w,
+        .h = canvas_size.h,
+        .res = res,
+        .x = draw_offset.x + shift.x,
+        .y = draw_offset.y + shift.y,
+        .clip = {clip.x, clip.y, clip.w, clip.h},
+    };
+    glBindFramebuffer(GL_FRAMEBUFFER, canvas_fbo[fb]);
+    glViewport(0, 0, tw, th);
+    glScissor(area.x, area.y, area.w, area.h);
+    glDisable(GL_BLEND);
+    draw(&pass, user);
+    glEnable(GL_BLEND);
+    glUseProgram(shader_program);
+    if (VBO != -1) {
+        glBindVertexArray(VAO);
+    }
+    InvalidateCanvas(&layout, fb, scissor_rect);
+    RestoreDrawTarget();
+    return 1;
+}
+
 int Draw_PushPrim(u_long* packets, int max_len) {
     int len = max_len;
     int code = (int)(*packets >> 24) & 0xFF;
