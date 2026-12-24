@@ -3097,7 +3097,9 @@ int Psyz_VideoDrawPicture(int slot, const short rect[4], const float map[4]) {
         v[i].r = v[i].g = v[i].b = 0x80;
         v[i].a = 0xFF;
         v[i].c = 0;
-        v[i].t = TPAGE_POLYGON | 0x100; // textured: colour 0x80 is 1.0
+        // textured: colour 0x80 is 1.0. No TPAGE_POLYGON: its half pixel shift
+        // puts the samples on the texel edges, the picture stood 1 px too low
+        v[i].t = 0x100;
         v[i].twin = TWIN_PACK(0xFF, 0xFF, 0, 0);
     }
     static const unsigned char quad[6] = {0, 1, 2, 1, 3, 2};
