@@ -575,6 +575,52 @@ int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h);
 int Psyz_VideoSetDarken(int on);
 
 /**
+ * @brief Keep a picture of the port in slot 0..2 (sdl3_gl only)
+ *
+ * w x h RGBA8 rows with no padding, colours premultiplied by alpha.
+ *
+ * @return 1, or 0 when there is no window or the GPU refused it
+ */
+int Psyz_VideoSetPicture(int slot, const void* rgba, int w, int h);
+
+/**
+ * @brief Draw a picture of Psyz_VideoSetPicture (sdl3_gl only)
+ *
+ * Call it from a GP0 command handler to order it in an ordering table.
+ *
+ * @param rect x0, y0, x1, y1 of the quad, in draw coordinates
+ * @param map origin (relative to rect x0, y0) and size of the whole picture
+ * @return 1 when drawn
+ */
+int Psyz_VideoDrawPicture(int slot, const short rect[4], const float map[4]);
+
+/**
+ * @brief What a canvas pass draws with (sdl3_gl only)
+ */
+typedef struct {
+    unsigned scene;  /**< texture: the canvas before the pass, row 0 is top */
+    unsigned target; /**< framebuffer to draw on: the canvas itself */
+    int w, h, res;   /**< canvas in game px, canvas px in a game px */
+    int x, y;        /**< game px of the canvas where draw coordinate 0,0 is */
+    int clip[4];     /**< x, y, w, h in game px of the canvas: the draw area */
+} PsyzCanvasPass;
+
+/**
+ * @brief Run the caller's GL over the canvas, in the order of the frame
+ *
+ * Call it from a GP0 command handler. draw starts with the target bound, the
+ * viewport on the canvas, the scissor on the draw area and blending off. It
+ * may change the program, the VAO, the framebuffer, the viewport, the scissor
+ * box and the textures of units 1 and up. It must not change the blend
+ * function, the blend equation or the colour mask, and must leave no pixel
+ * unpack buffer and no unpack row length or skip set.
+ *
+ * @return 1 when drawn; 0 without a native canvas or in a late pass
+ */
+int Psyz_VideoCanvasPass(
+    void (*draw)(const PsyzCanvasPass* pass, void* user), void* user);
+
+/**
  * @brief Late pass: primitives drawn over the presented frame only
  *
  * While on, primitives never reach VRAM or the wide canvas. The present
