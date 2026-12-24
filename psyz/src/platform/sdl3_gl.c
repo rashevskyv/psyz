@@ -3939,8 +3939,10 @@ static void DrawIndices(int start, int end) {
                                    sizeof(unsigned short)));
 }
 
-// the triangles in blend runs: a subtract run needs its own equation
-static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
+// the triangles in blend runs: a subtract run needs its own equation.
+// offscreen: the target is VRAM, not a canvas, and can be a texture later
+static void DrawRuns(
+    const Vertex* vb, const unsigned short* ib, int n, bool offscreen) {
     int prim_size = 3;
     int start = 0;
     while (start < n) {
@@ -3959,6 +3961,12 @@ static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
             int group_end = SubtractGroupEndIn(vb, ib, start, end);
             SetBlendMode(BLEND_SUB);
             if (is_untextured(&vb[ib[start]])) {
+                if (offscreen) {
+                    // PS1: it clears the mask bit (alpha), so black turns
+                    // transparent
+                    glBlendFuncSeparate(
+                        GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ZERO);
+                }
                 glUseProgram(flat_shader.program);
                 glUniform2fv(flat_shader.offset, 1, uni.offset);
                 glUniform2fv(flat_shader.half, 1, uni.half);
@@ -3966,6 +3974,10 @@ static void DrawRuns(const Vertex* vb, const unsigned short* ib, int n) {
                 glUniform1f(flat_shader.flip, uni.flip);
                 DrawIndices(start, group_end);
                 glUseProgram(shader_program);
+                if (offscreen) {
+                    glBlendFuncSeparate(
+                        GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+                }
             } else {
                 DrawIndices(start, group_end);
                 SetBlendMode(BLEND_SUB_OPAQUE);
@@ -4191,7 +4203,7 @@ void Draw_FlushBuffer(void) {
         // a screen shader draws HD art at 1x: half a mip level keeps thin lines
         Uni1f(uniform_hd_bias, &uni.bias, Fx_Active() ? -0.5f : 0.0f);
     }
-    DrawRuns(vertex_buf, index_buf, n_indices);
+    DrawRuns(vertex_buf, index_buf, n_indices, fb_index < 0);
     if (fb_index >= 0) {
         if (keep) {
             Cells_Set(GetFbRect(fb_index));
@@ -4345,7 +4357,7 @@ static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen) {
             }
             const int first = stream_first;
             stream_first += b->i0;
-            DrawRuns(pg->v, &pg->i[b->i0], b->ni);
+            DrawRuns(pg->v, &pg->i[b->i0], b->ni, false);
             stream_first = first;
         }
     }
