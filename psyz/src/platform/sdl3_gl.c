@@ -1984,6 +1984,66 @@ static void Draw_EnqueuePrim(int nv, int ni) {
     hd_cur = NULL;
 }
 
+// Psyz_VideoSetPicture: pictures of the port, drawn through the HD path
+#define PICTURE_COUNT 3
+static GLuint picture_tex[PICTURE_COUNT];
+
+int Psyz_VideoSetPicture(int slot, const void* rgba, int w, int h) {
+    if ((unsigned)slot >= PICTURE_COUNT || !rgba || !sdl3_window) {
+        return 0;
+    }
+    Draw_FlushBuffer();
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+    }
+    glActiveTexture(GL_TEXTURE1);
+    if (!picture_tex[slot]) {
+        glGenTextures(1, &picture_tex[slot]);
+    }
+    glBindTexture(GL_TEXTURE_2D, picture_tex[slot]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, rgba);
+    glActiveTexture(GL_TEXTURE0);
+    return glGetError() == GL_NO_ERROR;
+}
+
+int Psyz_VideoDrawPicture(int slot, const short rect[4], const float map[4]) {
+    if ((unsigned)slot >= PICTURE_COUNT || !picture_tex[slot] || late_cur) {
+        return 0;
+    }
+    Draw_FlushBuffer(); // a draw call of its own
+    Vertex* v = vertex_cur;
+    for (int i = 0; i < 4; i++) {
+        v[i].x = rect[i & 1 ? 2 : 0];
+        v[i].y = rect[i & 2 ? 3 : 1];
+        v[i].u = (unsigned short)(v[i].x - rect[0]);
+        v[i].v = (unsigned short)(v[i].y - rect[1]);
+        v[i].r = v[i].g = v[i].b = 0x80;
+        v[i].a = 0xFF;
+        v[i].c = 0;
+        v[i].t = TPAGE_POLYGON | 0x100; // textured: colour 0x80 is 1.0
+        v[i].twin = TWIN_PACK(0xFF, 0xFF, 0, 0);
+    }
+    static const unsigned char quad[6] = {0, 1, 2, 1, 3, 2};
+    for (int i = 0; i < 6; i++) {
+        index_cur[i] = (unsigned short)(n_vertices + quad[i]);
+    }
+    if (hd_over_count) {
+        Hd_OverHide(v, 4);
+    }
+    keep_batch = false;
+    Draw_EnqueueBuffer(4, 6);
+    const HdDraw draw = {.tex = picture_tex[slot],
+                         .map = {map[0], map[1], map[2], map[3]},
+                         .clamp = {0, 0, 1, 1}};
+    hd_cur = &draw;
+    Draw_FlushBuffer();
+    hd_cur = NULL;
+    return 1;
+}
+
 int Draw_PushPrim(u_long* packets, int max_len) {
     int len = max_len;
     int code = (int)(*packets >> 24) & 0xFF;
