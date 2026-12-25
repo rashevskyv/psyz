@@ -76,7 +76,7 @@ static struct HdOver {
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
 static void Hd_OverToCanvas(const struct HdOver* o);
-static void Hd_OverKeep(int fb);
+static void Hd_OverKeep(SDL_Rect r);
 // the box of the entries of framebuffer fb that a primitive can still hide, or
 // a bigger one. Each new entry must set stale; the other changes only shrink it
 static struct {
@@ -1892,7 +1892,7 @@ int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h) {
             return 0;
         }
     }
-    Hd_OverKeep(fb);
+    Hd_OverKeep(GetFbRect(fb));
     Blit(canvas_fbo[fb], (SDL_Rect){0, 0, tw, th}, keep_fbo,
          (SDL_Rect){0, 0, tw, th});
     hd_keep.x = x;
@@ -3639,20 +3639,16 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     Cells_Clean(area);
     BindDrawFbo();
     UpdateScissor();
+    if (layout.native) {
+        Hd_OverKeep(area);
+    }
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
         SDL_Rect fb = GetFbRect(i);
         if (SDL_HasRectIntersection(&area, &fb) && PrepareCanvas(&layout, i)) {
-            const SDL_Rect c = MapVramToCanvas(&layout, i, area, 1);
-            FillRect(canvas_fbo[i], ScaleRect(c, (int)canvas_res), r, g, b);
-            // the pictures that are drawn after a screen shader go as well
-            for (int k = 0; k < hd_over_count; k++) {
-                struct HdOver* o = &hd_over[k];
-                const SDL_Rect box = {
-                    o->x0 + canvas_shift[i].x, o->y0 + canvas_shift[i].y,
-                    o->x1 - o->x0, o->y1 - o->y0};
-                o->hidden |= o->fb == i && o->shade &&
-                             SDL_HasRectIntersection(&c, &box);
-            }
+            FillRect(canvas_fbo[i],
+                     ScaleRect(
+                         MapVramToCanvas(&layout, i, area, 1), (int)canvas_res),
+                     r, g, b);
         }
     }
 }
@@ -3727,6 +3723,9 @@ static void LoadImage_Upload(PS1_RECT* rect, u_long* p) {
     const Uint64 convert_t0 = SDL_GetPerformanceCounter();
     ConvertRgb5551ToRgba8888((const u16*)p, buf, count);
     pt.load_convert_us += Pt_Us(convert_t0);
+    if (layout.native) {
+        Hd_OverKeep(area);
+    }
 
     // an image touching the framebuffer being drawn only writes VRAM inside
     // it and its canvas gets all of it, so the overhang keeps nearby VRAM.
@@ -3910,14 +3909,9 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     Hd_ShadowMove(src_x, src_y, dst_x, dst_y, copy_w, copy_h);
     const VideoLayout layout = ResolveVideoLayout();
     if (layout.native) {
-        const SDL_Rect src = {src_x, src_y, copy_w, copy_h};
-        for (int i = 0; hd_over_count && i < fb_origin_count; i++) {
-            const SDL_Rect fb = GetFbRect(i);
-            if (SDL_HasRectIntersection(&src, &fb)) {
-                Hd_OverKeep(i);
-            }
-        }
-        SyncDirtyCanvases(&src);
+        Hd_OverKeep((SDL_Rect){src_x, src_y, copy_w, copy_h});
+        Hd_OverKeep((SDL_Rect){dst_x, dst_y, copy_w, copy_h});
+        SyncDirtyCanvases(&(SDL_Rect){src_x, src_y, copy_w, copy_h});
     } else {
         LeaveNative();
     }
@@ -4345,11 +4339,14 @@ static void Hd_OverToCanvas(const struct HdOver* o) {
     RestoreDrawTarget();
 }
 
-// the canvas fb is about to be copied (a melt): its pictures go into it first
-static void Hd_OverKeep(int fb) {
+// These VRAM pixels are about to be copied (a melt) or replaced: the pictures
+// in their rows go into the canvas first. The rows only: a canvas is wider.
+static void Hd_OverKeep(SDL_Rect r) {
     for (int i = 0; i < hd_over_count; i++) {
         struct HdOver* o = &hd_over[i];
-        if (o->fb == fb && o->shade && !o->hidden) {
+        const SDL_Rect fb = GetFbRect(o->fb);
+        if (o->shade && !o->hidden && SDL_HasRectIntersection(&r, &fb) &&
+            o->y0 < r.y + r.h && r.y < o->y1) {
             Hd_OverToCanvas(o);
             o->hidden = true;
         }
@@ -4357,9 +4354,10 @@ static void Hd_OverKeep(int fb) {
 }
 
 // An entry that the present of framebuffer fb does not draw. One from before
-// the shader came on has its copy in the canvas, so in the shader picture.
+// the shader came on has its copy in the canvas, so in the shader picture; an
+// additive one has none.
 static bool Hd_OverSkip(const struct HdOver* o, int fb) {
-    return o->fb != fb || o->hidden || (!o->shade && Fx_Active());
+    return o->fb != fb || o->hidden || (!o->shade && !o->add && Fx_Active());
 }
 
 // the hd_over primitives of the presented framebuffer, into the viewport d of
