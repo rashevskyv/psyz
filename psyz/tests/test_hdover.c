@@ -121,7 +121,13 @@ ZTEST_TEARDOWN(hdover) {
     Psyz_Shader = 0;
     Psyz_HdTexEnable(1);
     Psyz_HdTexAfterShader(NULL, 0);
+    Psyz_VideoSetScale(0);
+    Psyz_VideoSetAspectMode(PSYZ_ASPECT_DISPLAY);
+    Psyz_VideoSetLinearPresent(0);
+    Psyz_VideoSetInternalResolution(1);
     Psyz_VideoSetResolution(PSYZ_DEFAULT_RESOLUTION);
+    SDL_SetWindowSize(SDL_GL_GetCurrentWindow(), 1280, 720);
+    SDL_SyncWindow(SDL_GL_GetCurrentWindow());
     ResetGraph(0);
 }
 
@@ -213,13 +219,32 @@ static u_short Canvas(int x, int y) {
     return px[0] & 0x7FFF;
 }
 
+// the display of the file select in 16:9, as wide.c sets it: a 384 wide TV
+// frame with non-square pixels, at internal resolution 4
+static void FileSelect(void) {
+    Psyz_VideoSetAspectMode(PSYZ_ASPECT_DISPLAY);
+    Psyz_VideoSetLinearPresent(1);
+    Psyz_VideoSetInternalResolution(4);
+    Psyz_VideoSetScale(4);
+    Psyz_VideoSetResolution((PsyzSize){1920, 960});
+    SetDefDrawEnv(&f.draw, 0, 0, 384, 240);
+    SetDefDispEnv(&f.disp, 0, 0, 384, 240);
+    f.draw.dtd = 0;
+    f.draw.isbg = 1;
+    setRGB0(&f.draw, 0, 0, 96);
+    PutDispEnv(&f.disp);
+}
+
 // the HD colours at the window resolution, where the shader puts the same
 // rectangle of the canvas; the canvas has no copy
 ZTEST(hdover, drawn_after_the_shader) {
     static const int shaders[] = {SCANLINES, GEOM};
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < 4; s++) {
+        if (s == 2) {
+            FileSelect();
+        }
         int w, h, ref[4], got[4];
-        Psyz_Shader = shaders[s];
+        Psyz_Shader = shaders[s % 2];
         zexpect_s32_eq(1, Psyz_HdTexAfterShaderOn());
         unsigned char* img = Draw(WHITE_TILE, &w, &h);
         Box(img, w, h, White, ref);
@@ -228,13 +253,14 @@ ZTEST(hdover, drawn_after_the_shader) {
         Box(img, w, h, Pure, got);
         zprintf("  shader %d, window %dx%d: canvas rect %d,%d-%d,%d, HD "
                 "%d,%d-%d,%d, %d stripes\n",
-                shaders[s], w, h, ref[0], ref[1], ref[2], ref[3], got[0],
+                shaders[s % 2], w, h, ref[0], ref[1], ref[2], ref[3], got[0],
                 got[1], got[2], got[3], Stripes(img, w, got));
         for (int i = 0; i < 4; i++) {
             zexpect_s32_le(4, abs(got[i] - ref[i]));
         }
-        // 2 per game pixel; a 1x canvas holds 1 at most
-        zexpect_s32_ge(TW * 3 / 2, Stripes(img, w, got));
+        // 2 per game pixel; a 1x canvas holds 1 at most. The file select has
+        // only 1.7 window pixels for a stripe, the bend blurs some of them
+        zexpect_s32_ge(s < 2 ? TW * 3 / 2 : TW + 1, Stripes(img, w, got));
         free(img);
         zexpect_s32_eq(BG, Canvas(X + TW / 4, Y + TH / 2));
         zexpect_s32_eq(BG, Canvas(X + TW * 3 / 4, Y + TH / 2));
@@ -242,7 +268,7 @@ ZTEST(hdover, drawn_after_the_shader) {
 }
 
 // a covering primitive: the picture goes into the canvas, below the cover
-ZTEST(hdover, covered_goes_to_the_canvas) {
+static void Covered(void) {
     int w, h, box[4];
     Psyz_Shader = GEOM;
     unsigned char* img = Draw(COVERED, &w, &h);
@@ -251,6 +277,13 @@ ZTEST(hdover, covered_goes_to_the_canvas) {
     free(img);
     zexpect_s32_ne(BG, Canvas(X + TW / 4, Y + TH / 2));
     zexpect_s32_eq(0x03FF, Canvas(X + TW * 3 / 4, Y + TH / 2));
+}
+
+ZTEST(hdover, covered_goes_to_the_canvas) { Covered(); }
+
+ZTEST(hdover, covered_in_the_file_select) {
+    FileSelect();
+    Covered();
 }
 
 ZTEST(hdover, no_change_without_a_shader) {

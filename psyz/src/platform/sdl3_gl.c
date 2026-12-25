@@ -626,6 +626,7 @@ static struct {
     GLuint program;
     GLint origin, box;
 } fx_bend;
+static void Fx_BendLink(void);
 static GLuint fx_vao;
 #define FX_BEAMS 4
 static struct {
@@ -2934,6 +2935,20 @@ static void Draw_InitBuffer() {
     glBindVertexArray(0);
 }
 
+static void Fx_BendLink(void) {
+    if (!fx_bend.program) {
+        fx_bend.program = Fx_Link(fx_vert, fx_over, "hd over");
+        if (fx_bend.program) {
+            glUseProgram(fx_bend.program);
+            glUniform1i(glGetUniformLocation(fx_bend.program, "u_warp"),
+                        FX_UNIT_WARP);
+            fx_bend.origin =
+                glGetUniformLocation(fx_bend.program, "u_origin");
+            fx_bend.box = glGetUniformLocation(fx_bend.program, "u_box");
+        }
+    }
+}
+
 #ifndef __EMSCRIPTEN__
 // nouveau makes the machine code of a program at its first draw, and that
 // stalls a frame of play. So at start: build each screen shader and draw one
@@ -2981,6 +2996,7 @@ static void Fx_Warm(void) {
         Fx_Present(fbo, (SDL_Rect){0, 0, 256, 240}, 256, 240, dst);
     }
     Psyz_Shader = shader;
+    Fx_BendLink();
 #ifdef __SWITCH__
     // the scales of 720 and 1080 lines
     for (int k = 2; k <= 1 + FX_BEAMS; k++) {
@@ -4379,17 +4395,7 @@ static void Hd_OverAfterFx(int fb, SDL_Rect d) {
     if (bx0 >= bx1 || by0 >= by1) {
         return;
     }
-    if (!fx_bend.program) {
-        fx_bend.program = Fx_Link(fx_vert, fx_over, "hd over");
-        if (fx_bend.program) {
-            glUseProgram(fx_bend.program);
-            glUniform1i(glGetUniformLocation(fx_bend.program, "u_warp"),
-                        FX_UNIT_WARP);
-            fx_bend.origin =
-                glGetUniformLocation(fx_bend.program, "u_origin");
-            fx_bend.box = glGetUniformLocation(fx_bend.program, "u_box");
-        }
-    }
+    Fx_BendLink();
     glActiveTexture(GL_TEXTURE0);
     if (!fx_bend.program ||
         !Fx_Image(&fx_over_img, GL_RGBA8, d.w, d.h)) {
