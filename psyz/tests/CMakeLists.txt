@@ -23,6 +23,10 @@ set(PSYZ_TEST_SOURCES
 )
 
 add_executable(${PROJECT_NAME} ${PSYZ_TEST_SOURCES})
+# HD pictures and screen shaders: only this backend has them
+if(PSYZ_RENDERER STREQUAL "sdl3_gl" AND NOT PLATFORM_PSP)
+    target_sources(${PROJECT_NAME} PRIVATE test_hdover.c)
+endif()
 set_target_properties(${PROJECT_NAME} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(${PROJECT_NAME} PRIVATE ztest psyz)
 if(IS_PPSSPP_EMU)
