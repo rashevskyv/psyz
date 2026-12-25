@@ -131,7 +131,7 @@ ZTEST_TEARDOWN(hdover) {
     ResetGraph(0);
 }
 
-enum { WHITE_TILE, PICTURE, COVERED };
+enum { WHITE_TILE, PICTURE, COVERED, ADDITIVE };
 
 // draws the frame a few times (the first one builds the shader) and reads the window
 static unsigned char* Draw(int what, int* w, int* h) {
@@ -147,7 +147,9 @@ static unsigned char* Draw(int what, int* w, int* h) {
         setWH(&f.sprt, TW, TH);
         setUV0(&f.sprt, 0, 0);
         setRGB0(&f.sprt, 128, 128, 128);
-        SetDrawMode(&f.mode, 0, 0, getTPage(2, 0, 512, 0), NULL);
+        setSemiTrans(&f.sprt, what == ADDITIVE);
+        SetDrawMode(
+            &f.mode, 0, 0, getTPage(2, what == ADDITIVE, 512, 0), NULL);
         SetTile(&f.tile);
         if (what == WHITE_TILE) {
             setXY0(&f.tile, X, Y);
@@ -299,23 +301,41 @@ ZTEST(hdover, no_change_without_a_shader) {
     free(b);
 }
 
-// a melt copies the frame and a clear ends it: the picture goes with both
-ZTEST(hdover, copied_and_cleared_with_the_frame) {
+// a melt copies the frame: the picture is in the copy
+ZTEST(hdover, copied_with_the_frame) {
     RECT frame = {0, 0, 320, 240};
-    int w, h, box[4];
+    int w, h;
     Psyz_Shader = GEOM;
     free(Draw(PICTURE, &w, &h));
     MoveImage(&frame, 0, 256);
     DrawSync(0);
     zexpect_s32_ne(BG, Canvas(X + TW / 4, 256 + Y + TH / 2));
-    free(Draw(PICTURE, &w, &h));
-    ClearImage(&frame, 0, 0, 0);
-    DrawSync(0);
-    VSync(0);
-    unsigned char* img = Window(&w, &h);
-    Box(img, w, h, Pure, box);
-    zexpect_s32_eq(0, box[2]);
-    free(img);
+}
+
+// pixels written over its right half: the left half stays, in the canvas
+ZTEST(hdover, overwritten_with_the_frame) {
+    static u_short black[TW / 2 * TH];
+    RECT right = {X + TW / 2, Y, TW / 2, TH}, empty = {512, 256, TW / 2, TH};
+    Psyz_Shader = GEOM;
+    for (int write = 0; write < 3; write++) {
+        int w, h, box[4];
+        free(Draw(PICTURE, &w, &h));
+        if (write == 0) {
+            ClearImage(&right, 0, 0, 0);
+        } else if (write == 1) {
+            MoveImage(&empty, right.x, right.y);
+        } else {
+            LoadImage(&right, (u_long*)black);
+        }
+        DrawSync(0);
+        VSync(0);
+        unsigned char* img = Window(&w, &h);
+        Box(img, w, h, Pure, box);
+        zexpect_s32_le(TW, Stripes(img, w, box));
+        free(img);
+        zexpect_s32_ne(BG, Canvas(X + TW / 4, Y + TH / 2));
+        zexpect_s32_eq(0, Canvas(X + TW * 3 / 4, Y + TH / 2));
+    }
 }
 
 static void CastlePlay(void) {
@@ -326,18 +346,24 @@ static void CastlePlay(void) {
     Psyz_HdTexEnable(2);
 }
 
-// the shader comes on over a held frame, whose canvas has the picture already
-ZTEST(hdover, not_drawn_twice_in_a_held_frame) {
-    int w, h, box[4];
+// The shader comes on over a held frame. Its canvas has the picture already,
+// but not an additive one.
+ZTEST(hdover, drawn_once_in_a_held_frame) {
     CastlePlay();
-    free(Draw(PICTURE, &w, &h));
-    Psyz_Shader = GEOM;
-    VSync(0);
-    VSync(0);
-    unsigned char* img = Window(&w, &h);
-    Box(img, w, h, Pure, box);
-    zexpect_s32_le(TW, Stripes(img, w, box));
-    free(img);
+    setRGB0(&f.draw, 0, 0, 0); // the additive colours stay pure
+    for (int what = PICTURE; what <= ADDITIVE; what += ADDITIVE - PICTURE) {
+        int w, h, box[4];
+        Psyz_Shader = 0;
+        free(Draw(what, &w, &h));
+        Psyz_Shader = GEOM;
+        VSync(0);
+        VSync(0);
+        unsigned char* img = Window(&w, &h);
+        Box(img, w, h, Pure, box);
+        const int n = Stripes(img, w, box);
+        zexpect_s32_eq(what == ADDITIVE, n > TW);
+        free(img);
+    }
 }
 
 // castle play (mode 2): the over list with a shader off and on
