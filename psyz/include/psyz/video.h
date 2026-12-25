@@ -245,6 +245,20 @@ const char* Psyz_ShaderError(void);
 void Psyz_HdTexHide(const char* const* prefixes, int n);
 
 /**
+ * @brief HD files whose name starts with one of the prefixes are drawn after
+ * a built-in screen shader, at the window resolution, bent with it
+ *
+ * The same rules for the list as Psyz_HdTexHide. Not with a preset.
+ */
+void Psyz_HdTexAfterShader(const char* const* prefixes, int n);
+
+/**
+ * @brief 1 when such files are drawn after the shader now: a built-in shader
+ * that can carry them runs and the view draws over the picture
+ */
+int Psyz_HdTexAfterShaderOn(void);
+
+/**
  * @brief Keep the shown frame: VSync(0) does not present while this is on
  *
  * For a game that runs many frames of logic in a row with nothing to show

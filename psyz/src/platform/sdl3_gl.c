@@ -29,6 +29,7 @@
 #include "sdl3_draw.h"
 #include "rgb24.h"
 static bool Fx_Active(void); // the screen shader, hdtex.h asks
+static bool Fx_Carries(void); // and if HD pictures can be drawn over it
 #include "hdtex.h"
 
 static PsyzPresentTimes pt; // what Psyz_PresentTimes reads and clears
@@ -66,9 +67,15 @@ static struct HdOver {
     HdDraw hd;
     bool hidden, shown;
     bool add; // additive: drawn at present only, never hidden
+    // over a screen shader: not in the canvas until a primitive covers it,
+    // then drawn there with these
+    bool shade;
+    float sub[2];
+    SDL_Rect clip; // canvas scissor
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
+static void Hd_OverToCanvas(const struct HdOver* o);
 // the box of the entries of framebuffer fb that a primitive can still hide, or
 // a bigger one. Each new entry must set stale; the other changes only shrink it
 static struct {
@@ -613,6 +620,12 @@ typedef struct {
 } FxImage;
 // fx_src: the game picture at 1x; fx_mid: the picture of the pre pass
 static FxImage fx_src, fx_mid, fx_warp;
+// the HD pictures over a bent shader, and the pass that bends them
+static FxImage fx_over_img;
+static struct {
+    GLuint program;
+    GLint origin, box;
+} fx_bend;
 static GLuint fx_vao;
 #define FX_BEAMS 4
 static struct {
@@ -705,6 +718,14 @@ static bool Fx_Active(void) {
 }
 
 int Psyz_ShaderOn(void) { return Fx_Active(); }
+
+// a built-in shader whose bend is known: not a preset, not a bent geom that
+// runs in one pass
+static bool Fx_Carries(void) {
+    const int i = Psyz_Shader - 1;
+    return i >= 0 && i < FX_COUNT && !fx[i].failed &&
+           !(screen_shaders[i].warp && fx[i].plain && Psyz_ShaderCurve);
+}
 
 // 0 when it does not build
 static GLuint Fx_Link(const char* vert, const char* frag, const char* name) {
@@ -959,8 +980,10 @@ static void Fx_Reset(void) {
         glDeleteProgram(fx[i].warp);
     }
     memset(fx, 0, sizeof(fx));
-    FxImage* images[] = {&fx_src, &fx_mid, &fx_warp};
-    for (int i = 0; i < 3; i++) {
+    glDeleteProgram(fx_bend.program);
+    fx_bend.program = 0;
+    FxImage* images[] = {&fx_src, &fx_mid, &fx_warp, &fx_over_img};
+    for (int i = 0; i < 4; i++) {
         glDeleteFramebuffers(1, &images[i]->fbo);
         glDeleteTextures(1, &images[i]->tex);
         memset(images[i], 0, sizeof(*images[i]));
@@ -1917,7 +1940,8 @@ static bool PrepareRgb24(void) {
 // the underlay hides the whole window in this present (Psyz_UnderlayCoversCB)
 static bool under_covered;
 
-static void Hd_DrawOver(int fb, SDL_Rect p, int win_h);
+static void Hd_OverAfterFx(int fb, SDL_Rect d);
+static void Hd_DrawOver(int fb, GLuint fbo, SDL_Rect d);
 static void Late_Draw(int fb, SDL_Rect vp, SDL_Rect src, bool screen);
 static void Late_DrawScreen(int win_w, int win_h);
 
@@ -2362,8 +2386,12 @@ static void PlatformBackend_Present(void) {
                            canvas_fbo[fb_index], (SDL_Rect){0, 0, cw, ch},
                            layout.canvas.w, layout.canvas.h,
                            (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h})) {
-                // the picture has the HD art: no pass over it, but the
-                // entries count as shown
+                // only Psyz_HdTexAfterShader art is in the list; the rest
+                // of the entries count as shown
+                if (hd_over_count) {
+                    Hd_OverAfterFx(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h,
+                                                        p.w, p.h});
+                }
                 PlatformBackend_SkipPresent();
             } else {
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, canvas_fbo[fb_index]);
@@ -2372,7 +2400,8 @@ static void PlatformBackend_Present(void) {
                     win.h - p.y, GL_COLOR_BUFFER_BIT,
                     present_linear ? GL_LINEAR : GL_NEAREST);
                 if (hd_over_count) {
-                    Hd_DrawOver(fb_index, p, win.h);
+                    Hd_DrawOver(fb_index, 0,
+                                (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h});
                 }
             }
             Late_Draw(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h},
@@ -3036,6 +3065,11 @@ static void Hd_OverHide(const Vertex* v, int nv) {
         if (!hd_over[i].hidden && !hd_over[i].shown && !hd_over[i].add &&
             hd_over[i].fb == fb && x0 < hd_over[i].x1 && hd_over[i].x0 < x1 &&
             y0 < hd_over[i].y1 && hd_over[i].y0 < y1) {
+            // ponytail: an earlier entry that only this one overlaps stays
+            // over it; draw those to the canvas too if it shows
+            if (hd_over[i].shade) {
+                Hd_OverToCanvas(&hd_over[i]);
+            }
             hd_over[i].hidden = true;
             if (hd_over_hidden_logs < 8) {
                 hd_over_hidden_logs++;
@@ -3070,7 +3104,9 @@ static void Draw_EnqueuePrim(int nv, int ni) {
     // its own entry comes after the earlier ones, so the order stays right.
     // Hiding the earlier entries drew them at the canvas resolution: the
     // pick-up banner strips (skewed quads whose boxes overlap) were blocky
-    if (hd_over_count && !(hd && hd->over)) {
+    // a full list: this one goes into the canvas and hides as any primitive
+    if (hd_over_count &&
+        !(hd && hd->over && (hd_over_count < HD_OVER_MAX || !Fx_Active()))) {
         Hd_OverHide(vertex_cur, nv);
     }
     if (!hd && keep == keep_batch) {
@@ -3219,9 +3255,6 @@ int Psyz_VideoCanvasPass(
             return 0;
         }
     }
-    const SDL_Rect area = ScaleRect(clip, res);
-    Blit(canvas_fbo[fb], area, pass_fbo, area);
-
     const FbOrigin shift = canvas_shift[fb];
     if (hd_over_count) {
         Vertex v[4];
@@ -3233,6 +3266,9 @@ int Psyz_VideoCanvasPass(
         }
         Hd_OverHide(v, 4);
     }
+
+    const SDL_Rect area = ScaleRect(clip, res);
+    Blit(canvas_fbo[fb], area, pass_fbo, area);
 
     const PsyzCanvasPass pass = {
         .scene = pass_tex,
@@ -4163,7 +4199,11 @@ void Draw_FlushBuffer(void) {
             o->hd = *hd_cur;
             o->hidden = false;
             o->add = Hd_OverAdditive(&vertex_buf[0]);
-            if (o->add) {
+            o->shade = Fx_Active();
+            o->sub[0] = grid_scale_x != 1.0f ? 1.0f : render_scale;
+            o->sub[1] = render_scale;
+            o->clip = ScaleRect(canvas_rect, (int)internal_res);
+            if (o->add || o->shade) {
                 n_indices = 0;
             }
         }
@@ -4212,24 +4252,62 @@ void Draw_FlushBuffer(void) {
     Draw_ResetBuffer();
 }
 
-// the hd_over primitives of the presented framebuffer, into the window
-// rect p of the canvas (window 0 is at the bottom: y flips)
-static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
-    if (VBO == -1) {
-        return;
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(p.x, win_h - p.y - p.h, p.w, p.h);
+// the textures and uniforms of one hd_over entry, the program bound
+static void Hd_OverState(const struct HdOver* o, float bias) {
+    Uni2f(uniform_draw_offset, uni.offset, o->offset[0], o->offset[1]);
+    Uni2f(uniform_half_pixel, uni.half, o->half[0], o->half[1]);
+    Uni2f(uniform_target_size, uni.target, o->target[0], o->target[1]);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, o->hd.tex);
+    glActiveTexture(GL_TEXTURE0);
+    Uni4fv(uniform_hd_map, uni.map, o->hd.map);
+    Uni4fv(uniform_hd_clamp, uni.clamp, o->hd.clamp);
+    Uni1f(uniform_hd_bias, &uni.bias, bias);
+}
+
+static void Hd_OverBind(float flip) {
     glUseProgram(shader_program);
     glBindVertexArray(VAO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, vram_texture);
-    Uni1f(uniform_flip_y, &uni.flip, -1.0f);
-    Uni2f(uniform_sub_grid, uni.grid, 1.0f, 1.0f); // window pixels: no PS1 grid
+    Uni1f(uniform_flip_y, &uni.flip, flip);
     UniHdOn(1);
     SetBlendMode(BLEND_ADD);
+}
+
+// an entry that a primitive is about to cover: into its canvas now, as HD
+// goes under a screen shader. The batch still collected cannot overlap it.
+static void Hd_OverToCanvas(const struct HdOver* o) {
+    const VideoLayout layout = ResolveVideoLayout();
+    if (!PrepareCanvas(&layout, o->fb)) {
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, canvas_fbo[o->fb]);
+    glViewport(0, 0, canvas_size.w * (GLsizei)internal_res,
+               canvas_size.h * (GLsizei)internal_res);
+    glScissor(o->clip.x, o->clip.y, o->clip.w, o->clip.h);
+    Hd_OverBind(1.0f);
+    Uni2f(uniform_sub_grid, uni.grid, o->sub[0], o->sub[1]);
+    Hd_OverState(o, -0.5f);
+    Stream_Upload(o->v, 4, o->idx, o->ni);
+    DrawIndices(0, o->ni);
+    InvalidateCanvas(&layout, o->fb,
+                     (SDL_Rect){o->x0, o->y0, o->x1 - o->x0, o->y1 - o->y0});
+    RestoreDrawTarget();
+}
+
+// the hd_over primitives of the presented framebuffer, into the viewport d of
+// fbo (row 0 is at the bottom: y flips)
+static void Hd_DrawOver(int fb, GLuint fbo, SDL_Rect d) {
+    if (VBO == -1) {
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(d.x, d.y, d.w, d.h);
+    Hd_OverBind(-1.0f);
+    Uni2f(uniform_sub_grid, uni.grid, 1.0f, 1.0f); // window pixels: no PS1 grid
     // one upload for all the entries, then only draws
     static Vertex v[HD_OVER_MAX * 4];
     static unsigned short idx[HD_OVER_MAX * 6];
@@ -4259,18 +4337,99 @@ static void Hd_DrawOver(int fb, SDL_Rect p, int win_h) {
         if (o->fb != fb || o->hidden) {
             continue;
         }
-        Uni2f(uniform_draw_offset, uni.offset, o->offset[0], o->offset[1]);
-        Uni2f(uniform_half_pixel, uni.half, o->half[0], o->half[1]);
-        Uni2f(uniform_target_size, uni.target, o->target[0], o->target[1]);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, o->hd.tex);
-        glActiveTexture(GL_TEXTURE0);
-        Uni4fv(uniform_hd_map, uni.map, o->hd.map);
-        Uni4fv(uniform_hd_clamp, uni.clamp, o->hd.clamp);
-        Uni1f(uniform_hd_bias, &uni.bias, 0.0f);
+        Hd_OverState(o, 0.0f);
         DrawIndices(first, first + o->ni);
         first += o->ni;
     }
+}
+
+// the list over a screen shader picture at the window rect d. A bent shader:
+// flat into a picture of the output size, then one pass that bends it
+static void Hd_OverAfterFx(int fb, SDL_Rect d) {
+    const int i = Psyz_Shader - 1;
+    if (i >= FX_COUNT || !screen_shaders[i].warp || Psyz_ShaderCurve <= 0 ||
+        fx[i].plain) {
+        Hd_DrawOver(fb, 0, d);
+        return;
+    }
+    // the box of the entries, in picture pixels from the top left
+    float x0 = (float)d.w, y0 = (float)d.h, x1 = 0, y1 = 0;
+    for (int n = 0; n < hd_over_count; n++) {
+        const struct HdOver* o = &hd_over[n];
+        if (o->fb != fb || o->hidden) {
+            continue;
+        }
+        // one canvas pixel around: polygons move by half of one
+        const float px = (float)d.w / o->target[0];
+        const float py = (float)d.h / o->target[1];
+        for (int k = 0; k < 4; k++) {
+            if (k == 3 && o->ni < 6) {
+                break;
+            }
+            const float x = ((float)o->v[k].x + o->offset[0]) * px;
+            const float y = ((float)o->v[k].y + o->offset[1]) * py;
+            x0 = SDL_min(x0, x - px);
+            y0 = SDL_min(y0, y - py);
+            x1 = SDL_max(x1, x + px);
+            y1 = SDL_max(y1, y + py);
+        }
+    }
+    const int bx0 = SDL_max((int)x0, 0), by0 = SDL_max((int)y0, 0);
+    const int bx1 = SDL_min((int)x1 + 1, d.w), by1 = SDL_min((int)y1 + 1, d.h);
+    if (bx0 >= bx1 || by0 >= by1) {
+        return;
+    }
+    if (!fx_bend.program) {
+        fx_bend.program = Fx_Link(fx_vert, fx_over, "hd over");
+        if (fx_bend.program) {
+            glUseProgram(fx_bend.program);
+            glUniform1i(glGetUniformLocation(fx_bend.program, "u_warp"),
+                        FX_UNIT_WARP);
+            fx_bend.origin =
+                glGetUniformLocation(fx_bend.program, "u_origin");
+            fx_bend.box = glGetUniformLocation(fx_bend.program, "u_box");
+        }
+    }
+    glActiveTexture(GL_TEXTURE0);
+    if (!fx_bend.program ||
+        !Fx_Image(&fx_over_img, GL_RGBA8, d.w, d.h)) {
+        Hd_DrawOver(fb, 0, d);
+        return;
+    }
+    if (fx_over_img.filter != GL_LINEAR) {
+        fx_over_img.filter = GL_LINEAR;
+        glBindTexture(GL_TEXTURE_2D, fx_over_img.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fx_over_img.fbo);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(bx0, d.h - by1, bx1 - bx0, by1 - by0);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0, 0, 0, 1);
+    Hd_DrawOver(fb, fx_over_img.fbo, (SDL_Rect){0, 0, d.w, d.h});
+
+    // the bend moves a point by less than 3% of the picture at curve 1
+    const int mx = d.w * Psyz_ShaderCurve * 3 / 10000 + 2;
+    const int my = d.h * Psyz_ShaderCurve * 3 / 10000 + 2;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(d.x, d.y, d.w, d.h);
+    glScissor(d.x + SDL_max(bx0 - mx, 0), d.y + d.h - SDL_min(by1 + my, d.h),
+              SDL_min(bx1 + mx, d.w) - SDL_max(bx0 - mx, 0),
+              SDL_min(by1 + my, d.h) - SDL_max(by0 - my, 0));
+    glUseProgram(fx_bend.program);
+    glUniform2f(fx_bend.origin, (float)d.x, (float)d.y);
+    // half a texel inside: the filter reads nothing that was not cleared
+    glUniform4f(fx_bend.box, (bx0 + 0.5f) / d.w, (by0 + 0.5f) / d.h,
+                (bx1 - 0.5f) / d.w, (by1 - 0.5f) / d.h);
+    glBindVertexArray(fx_vao);
+    glBindTexture(GL_TEXTURE_2D, fx_over_img.tex);
+    glDrawArrays(GL_TRIANGLES, 0, 3); // fx_warp is still on its unit
+    glDisable(GL_SCISSOR_TEST);
+    glBindVertexArray(VAO);
+    glUseProgram(shader_program);
+    glBindTexture(GL_TEXTURE_2D, vram_texture);
 }
 
 // src describes the display for screen batches, otherwise the canvas or VRAM.

@@ -50,6 +50,7 @@ typedef struct {
     u32 hash, clut;
     bool has_clut, failed, wide, packed;
     bool hidden; // Psyz_HdTexHide
+    bool after;  // Psyz_HdTexAfterShader
     char* path;
     const u8* mem; // the file bytes when linked in (Psyz_HdTexAddMem)
     size_t msize;
@@ -237,9 +238,13 @@ static const char* const* hd_hide;
 static int hd_hide_count;
 static bool hd_hidden_hit; // the last Hd_Find passed over a hidden file
 
-static bool Hd_Hidden(const char* name) {
-    for (int i = 0; i < hd_hide_count; i++) {
-        if (!strncmp(name, hd_hide[i], strlen(hd_hide[i]))) {
+// Psyz_HdTexAfterShader: the name prefixes drawn after a screen shader
+static const char* const* hd_after;
+static int hd_after_count;
+
+static bool Hd_Listed(const char* name, const char* const* prefixes, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!strncmp(name, prefixes[i], strlen(prefixes[i]))) {
             return true;
         }
     }
@@ -255,8 +260,26 @@ void Psyz_HdTexHide(const char* const* prefixes, int n) {
     hd_hide_count = n;
     for (int i = 0; i < hd_count; i++) {
         // path is label/name
-        hd_files[i].hidden = Hd_Hidden(strrchr(hd_files[i].path, '/') + 1);
+        hd_files[i].hidden = Hd_Listed(
+            strrchr(hd_files[i].path, '/') + 1, hd_hide, hd_hide_count);
     }
+}
+
+void Psyz_HdTexAfterShader(const char* const* prefixes, int n) {
+    if (prefixes == hd_after && n == hd_after_count) {
+        return;
+    }
+    hd_after = prefixes;
+    hd_after_count = n;
+    for (int i = 0; i < hd_count; i++) {
+        hd_files[i].after = Hd_Listed(
+            strrchr(hd_files[i].path, '/') + 1, hd_after, hd_after_count);
+    }
+}
+
+// false in a view without canvases: nothing is drawn over the picture there
+int Psyz_HdTexAfterShaderOn(void) {
+    return hd_on && Fx_Carries() && ResolveVideoLayout().native;
 }
 
 // one picture into the index; mem NULL: a loose file at label/name.
@@ -320,7 +343,9 @@ static int Hd_AddFile(const char* label, const char* name, const u8* mem,
     f.dir = hd_dirs;
     f.mem = mem;
     f.msize = msize;
-    f.hidden = Hd_Hidden(strrchr(f.path, '/') + 1);
+    const char* base = strrchr(f.path, '/') + 1;
+    f.hidden = Hd_Listed(base, hd_hide, hd_hide_count);
+    f.after = Hd_Listed(base, hd_after, hd_after_count);
     hd_files[hd_count++] = f;
     return 1;
 }
@@ -1147,8 +1172,10 @@ static const HdDraw* Hd_MatchPrim(const Vertex* v, int nv) {
             fprintf(stderr, "[hd] %s on\n", f->path);
         }
         f->last_use = hd_frame;
-        // a screen shader takes the whole picture: no HD pass over it
-        hd_draw.over = hd_on == 2 && !r->play && !Fx_Active();
+        // a screen shader takes the whole picture: only the files of
+        // Psyz_HdTexAfterShader get an HD pass over it
+        hd_draw.over = (hd_on == 2 && !r->play && !Fx_Active()) ||
+                       (f->after && Fx_Carries());
         if (!hd_draw.over) {
             hd_recent = 2; // the overlay (mode 2) keeps the resolution
         }

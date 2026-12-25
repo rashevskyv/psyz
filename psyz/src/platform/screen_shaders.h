@@ -597,6 +597,21 @@ static const char fx_geom[] = {
     "    o_color = vec4(mul_res, 1.0);\n"
     "}\n"};
 
+// the flat HD pictures of the output size, bent as fx_geom bends the picture;
+// after fx_vert. u_box: where u_src holds them, in picture coordinates
+static const char fx_over[] = {
+    FX_HEAD
+    "uniform sampler2D u_warp;\n"
+    "uniform vec2 u_origin;\n"
+    "uniform vec4 u_box;\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy - u_origin);\n"
+    "    vec2 xy = texelFetch(u_warp, p, 0).xy;\n"
+    "    if (any(lessThan(xy, u_box.xy)) || any(greaterThan(xy, u_box.zw)))\n"
+    "        discard;\n"
+    "    o_color = texture(u_src, vec2(xy.x, 1.0 - xy.y));\n"
+    "}\n"};
+
 // the order of Psyz_Shader, from 1
 static const struct {
     const char* name;
