@@ -299,13 +299,50 @@ ZTEST(hdover, no_change_without_a_shader) {
     free(b);
 }
 
-// castle play (mode 2): the over list with a shader off and on
-ZTEST(hdover, castle_play) {
+// a melt copies the frame and a clear ends it: the picture goes with both
+ZTEST(hdover, copied_and_cleared_with_the_frame) {
+    RECT frame = {0, 0, 320, 240};
+    int w, h, box[4];
+    Psyz_Shader = GEOM;
+    free(Draw(PICTURE, &w, &h));
+    MoveImage(&frame, 0, 256);
+    DrawSync(0);
+    zexpect_s32_ne(BG, Canvas(X + TW / 4, 256 + Y + TH / 2));
+    free(Draw(PICTURE, &w, &h));
+    ClearImage(&frame, 0, 0, 0);
+    DrawSync(0);
+    VSync(0);
+    unsigned char* img = Window(&w, &h);
+    Box(img, w, h, Pure, box);
+    zexpect_s32_eq(0, box[2]);
+    free(img);
+}
+
+static void CastlePlay(void) {
     static int allowed;
     if (!allowed) {
         allowed = Psyz_HdTexAllow(512, 0, TW, TH, 16);
     }
     Psyz_HdTexEnable(2);
+}
+
+// the shader comes on over a held frame, whose canvas has the picture already
+ZTEST(hdover, not_drawn_twice_in_a_held_frame) {
+    int w, h, box[4];
+    CastlePlay();
+    free(Draw(PICTURE, &w, &h));
+    Psyz_Shader = GEOM;
+    VSync(0);
+    VSync(0);
+    unsigned char* img = Window(&w, &h);
+    Box(img, w, h, Pure, box);
+    zexpect_s32_le(TW, Stripes(img, w, box));
+    free(img);
+}
+
+// castle play (mode 2): the over list with a shader off and on
+ZTEST(hdover, castle_play) {
+    CastlePlay();
     for (int shader = 0; shader <= GEOM; shader += GEOM) {
         int w, h, box[4];
         Psyz_Shader = shader;

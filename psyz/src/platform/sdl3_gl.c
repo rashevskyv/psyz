@@ -71,11 +71,12 @@ static struct HdOver {
     // then drawn there with these
     bool shade;
     float sub[2];
-    SDL_Rect clip; // canvas scissor
+    SDL_Rect clip; // canvas pixels
 } hd_over[HD_OVER_MAX];
 static int hd_over_count, hd_over_hidden_logs;
 static bool hd_over_full_logged;
 static void Hd_OverToCanvas(const struct HdOver* o);
+static void Hd_OverKeep(int fb);
 // the box of the entries of framebuffer fb that a primitive can still hide, or
 // a bigger one. Each new entry must set stale; the other changes only shrink it
 static struct {
@@ -625,8 +626,8 @@ static FxImage fx_over_img;
 static struct {
     GLuint program;
     GLint origin, box;
+    bool tried; // no retry every frame
 } fx_bend;
-static void Fx_BendLink(void);
 static GLuint fx_vao;
 #define FX_BEAMS 4
 static struct {
@@ -982,7 +983,7 @@ static void Fx_Reset(void) {
     }
     memset(fx, 0, sizeof(fx));
     glDeleteProgram(fx_bend.program);
-    fx_bend.program = 0;
+    memset(&fx_bend, 0, sizeof(fx_bend));
     FxImage* images[] = {&fx_src, &fx_mid, &fx_warp, &fx_over_img};
     for (int i = 0; i < 4; i++) {
         glDeleteFramebuffers(1, &images[i]->fbo);
@@ -1891,6 +1892,7 @@ int Psyz_VideoKeepCanvas(int fb_x, int fb_y, int x, int y, int w, int h) {
             return 0;
         }
     }
+    Hd_OverKeep(fb);
     Blit(canvas_fbo[fb], (SDL_Rect){0, 0, tw, th}, keep_fbo,
          (SDL_Rect){0, 0, tw, th});
     hd_keep.x = x;
@@ -2387,13 +2389,10 @@ static void PlatformBackend_Present(void) {
                            canvas_fbo[fb_index], (SDL_Rect){0, 0, cw, ch},
                            layout.canvas.w, layout.canvas.h,
                            (SDL_Rect){p.x, win.h - p.y - p.h, p.w, p.h})) {
-                // only Psyz_HdTexAfterShader art is in the list; the rest
-                // of the entries count as shown
                 if (hd_over_count) {
                     Hd_OverAfterFx(fb_index, (SDL_Rect){p.x, win.h - p.y - p.h,
                                                         p.w, p.h});
                 }
-                PlatformBackend_SkipPresent();
             } else {
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, canvas_fbo[fb_index]);
                 glBlitFramebuffer(
@@ -2936,7 +2935,8 @@ static void Draw_InitBuffer() {
 }
 
 static void Fx_BendLink(void) {
-    if (!fx_bend.program) {
+    if (!fx_bend.tried) {
+        fx_bend.tried = true;
         fx_bend.program = Fx_Link(fx_vert, fx_over, "hd over");
         if (fx_bend.program) {
             glUseProgram(fx_bend.program);
@@ -3014,6 +3014,10 @@ static void Fx_Warm(void) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glUseProgram(flat_shader.program);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (fx_bend.program) {
+        glUseProgram(fx_bend.program);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
@@ -3638,10 +3642,17 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     for (int i = 0; layout.native && i < fb_origin_count; i++) {
         SDL_Rect fb = GetFbRect(i);
         if (SDL_HasRectIntersection(&area, &fb) && PrepareCanvas(&layout, i)) {
-            FillRect(canvas_fbo[i],
-                     ScaleRect(
-                         MapVramToCanvas(&layout, i, area, 1), (int)canvas_res),
-                     r, g, b);
+            const SDL_Rect c = MapVramToCanvas(&layout, i, area, 1);
+            FillRect(canvas_fbo[i], ScaleRect(c, (int)canvas_res), r, g, b);
+            // the pictures that are drawn after a screen shader go as well
+            for (int k = 0; k < hd_over_count; k++) {
+                struct HdOver* o = &hd_over[k];
+                const SDL_Rect box = {
+                    o->x0 + canvas_shift[i].x, o->y0 + canvas_shift[i].y,
+                    o->x1 - o->x0, o->y1 - o->y0};
+                o->hidden |= o->fb == i && o->shade &&
+                             SDL_HasRectIntersection(&c, &box);
+            }
         }
     }
 }
@@ -3899,7 +3910,14 @@ void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     Hd_ShadowMove(src_x, src_y, dst_x, dst_y, copy_w, copy_h);
     const VideoLayout layout = ResolveVideoLayout();
     if (layout.native) {
-        SyncDirtyCanvases(&(SDL_Rect){src_x, src_y, copy_w, copy_h});
+        const SDL_Rect src = {src_x, src_y, copy_w, copy_h};
+        for (int i = 0; hd_over_count && i < fb_origin_count; i++) {
+            const SDL_Rect fb = GetFbRect(i);
+            if (SDL_HasRectIntersection(&src, &fb)) {
+                Hd_OverKeep(i);
+            }
+        }
+        SyncDirtyCanvases(&src);
     } else {
         LeaveNative();
     }
@@ -4218,7 +4236,7 @@ void Draw_FlushBuffer(void) {
             o->shade = Fx_Active();
             o->sub[0] = grid_scale_x != 1.0f ? 1.0f : render_scale;
             o->sub[1] = render_scale;
-            o->clip = ScaleRect(canvas_rect, (int)internal_res);
+            o->clip = canvas_rect;
             if (o->add || o->shade) {
                 n_indices = 0;
             }
@@ -4303,7 +4321,8 @@ static void Hd_OverToCanvas(const struct HdOver* o) {
     glBindFramebuffer(GL_FRAMEBUFFER, canvas_fbo[o->fb]);
     glViewport(0, 0, canvas_size.w * (GLsizei)internal_res,
                canvas_size.h * (GLsizei)internal_res);
-    glScissor(o->clip.x, o->clip.y, o->clip.w, o->clip.h);
+    const SDL_Rect s = ScaleRect(o->clip, (int)internal_res);
+    glScissor(s.x, s.y, s.w, s.h);
     Hd_OverBind(1.0f);
     Uni2f(uniform_sub_grid, uni.grid, o->sub[0], o->sub[1]);
     Hd_OverState(o, -0.5f);
@@ -4312,6 +4331,23 @@ static void Hd_OverToCanvas(const struct HdOver* o) {
     InvalidateCanvas(&layout, o->fb,
                      (SDL_Rect){o->x0, o->y0, o->x1 - o->x0, o->y1 - o->y0});
     RestoreDrawTarget();
+}
+
+// the canvas fb is about to be copied (a melt): its pictures go into it first
+static void Hd_OverKeep(int fb) {
+    for (int i = 0; i < hd_over_count; i++) {
+        struct HdOver* o = &hd_over[i];
+        if (o->fb == fb && o->shade && !o->hidden) {
+            Hd_OverToCanvas(o);
+            o->hidden = true;
+        }
+    }
+}
+
+// An entry that the present of framebuffer fb does not draw. One from before
+// the shader came on has its copy in the canvas, so in the shader picture.
+static bool Hd_OverSkip(const struct HdOver* o, int fb) {
+    return o->fb != fb || o->hidden || (!o->shade && Fx_Active());
 }
 
 // the hd_over primitives of the presented framebuffer, into the viewport d of
@@ -4335,7 +4371,7 @@ static void Hd_DrawOver(int fb, GLuint fbo, SDL_Rect d) {
         }
         o->shown = true;
         hd_live.stale = true;
-        if (o->hidden) {
+        if (Hd_OverSkip(o, fb)) {
             continue;
         }
         memcpy(&v[nv], o->v, sizeof(o->v));
@@ -4350,7 +4386,7 @@ static void Hd_DrawOver(int fb, GLuint fbo, SDL_Rect d) {
     }
     for (int i = 0, first = 0; i < hd_over_count; i++) {
         struct HdOver* o = &hd_over[i];
-        if (o->fb != fb || o->hidden) {
+        if (Hd_OverSkip(o, fb)) {
             continue;
         }
         Hd_OverState(o, 0.0f);
@@ -4371,8 +4407,11 @@ static void Hd_OverAfterFx(int fb, SDL_Rect d) {
     // the box of the entries, in picture pixels from the top left
     float x0 = (float)d.w, y0 = (float)d.h, x1 = 0, y1 = 0;
     for (int n = 0; n < hd_over_count; n++) {
-        const struct HdOver* o = &hd_over[n];
-        if (o->fb != fb || o->hidden) {
+        struct HdOver* o = &hd_over[n];
+        if (o->fb == fb) {
+            o->shown = true;
+        }
+        if (Hd_OverSkip(o, fb)) {
             continue;
         }
         // one canvas pixel around: polygons move by half of one
@@ -4432,6 +4471,8 @@ static void Hd_OverAfterFx(int fb, SDL_Rect d) {
     glBindVertexArray(fx_vao);
     glBindTexture(GL_TEXTURE_2D, fx_over_img.tex);
     glDrawArrays(GL_TRIANGLES, 0, 3); // fx_warp is still on its unit
+    const SDL_Rect s = ScaleRect(scissor_rect, (int)internal_res);
+    glScissor(s.x, s.y, s.w, s.h); // the box of the game, for the next frame
     glDisable(GL_SCISSOR_TEST);
     glBindVertexArray(VAO);
     glUseProgram(shader_program);
